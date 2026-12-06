@@ -10,6 +10,12 @@ Pipeline:
     3. Roll the model out autoregressively in 6h steps.
     4. Report the output variables and pressure levels, and save the forecast
          to ./data for plotting.
+         
+Next steps:
+ - Plot IVT using the formula. Need specific_humidity, u_wind, v_wind (For wind vector magnitude)
+ - For each AR, check initial conditions 1 / 3 / 5 / 7 days before landfall
+ - Extract landfall latitude / peak IVT. Bonus: AR category
+ - Compare with archived GFS runs
 
 Usage:
     python model.py                                   # 2024-02-03T00, 24h
@@ -141,6 +147,50 @@ def regrid_conservative(x, w_lat, w_lon, min_valid_fraction=1e-9):
     return out.astype(np.float32)
 
 
+def fetch_era5(times, variables, levels):
+    """Fetches ERA5 fields from ARCO-ERA5, conservatively regridded to 1 deg.
+
+    Args:
+        times: Times (UTC) to fetch. ERA5 is hourly, so any hour works.
+        variables: ERA5 variable names (as in ARCO-ERA5 / the model).
+        levels: Pressure levels (hPa) for the upper-air variables.
+
+    Returns:
+        Dataset on (time, [level,] lat, lon), lat ascending and lon in [0, 360).
+        STATIC_VARS are taken at the last time and have no time dim.
+    """
+    times = pd.DatetimeIndex(times)
+    lat = np.linspace(-90, 90, int(180 / RESOLUTION) + 1, dtype=np.float32)
+    lon = np.arange(0, 360, RESOLUTION, dtype=np.float32)
+
+    # chunks=None opens lazily without dask; a dask graph over this store's
+    # ~1.3M time chunks per variable does not fit in memory.
+    arco = xarray.open_zarr(ARCO_ERA5_URL, chunks=None)
+    last_valid = pd.Timestamp(arco.attrs["valid_time_stop_era5t"])
+    if times.max() > last_valid:
+        raise ValueError(f"ARCO-ERA5 only has data up to {last_valid}.")
+    w_lat = _conservative_lat_weights(arco.latitude.values, lat)
+    w_lon = _conservative_lon_weights(arco.longitude.values, lon)
+
+    data_vars = {}
+    for var in variables:
+        t0 = time.time()
+        da = arco[var]
+        if var in STATIC_VARS:
+            da = da.sel(time=times[-1])
+        else:
+            da = da.sel(time=times)
+        if "level" in da.dims:
+            da = da.sel(level=list(levels))
+        dims = da.dims[:-2] + ("lat", "lon")
+        data_vars[var] = (dims, regrid_conservative(da.values, w_lat, w_lon))
+        print(f"  {var:28s} {time.time() - t0:5.1f}s")
+    return xarray.Dataset(
+            data_vars,
+            coords={"time": times, "level": list(levels), "lat": lat, "lon": lon},
+    )
+
+
 def fetch_era5_inputs(init_time, task, num_steps):
     """Builds the model's input dataset from ARCO-ERA5 at 1 deg.
 
@@ -158,9 +208,6 @@ def fetch_era5_inputs(init_time, task, num_steps):
     all_times = pd.date_range(
             input_times[0], periods=len(input_times) + num_steps, freq=STEP)
 
-    lat = np.linspace(-90, 90, int(180 / RESOLUTION) + 1, dtype=np.float32)
-    lon = np.arange(0, 360, RESOLUTION, dtype=np.float32)
-    levels = list(task.pressure_levels)
     era5_vars = [v for v in task.input_variables
                              if v not in task.forcing_variables]
 
@@ -170,32 +217,7 @@ def fetch_era5_inputs(init_time, task, num_steps):
     else:
         print(f"Fetching ERA5 {list(input_times.strftime('%Y-%m-%dT%H'))} "
                     "from ARCO-ERA5 ...")
-        # chunks=None opens lazily without dask; a dask graph over this store's
-        # ~1.3M time chunks per variable does not fit in memory.
-        arco = xarray.open_zarr(ARCO_ERA5_URL, chunks=None)
-        last_valid = pd.Timestamp(arco.attrs["valid_time_stop_era5t"])
-        if init_time > last_valid:
-            raise ValueError(f"ARCO-ERA5 only has data up to {last_valid}.")
-        w_lat = _conservative_lat_weights(arco.latitude.values, lat)
-        w_lon = _conservative_lon_weights(arco.longitude.values, lon)
-
-        data_vars = {}
-        for var in era5_vars:
-            t0 = time.time()
-            da = arco[var]
-            if var in STATIC_VARS:
-                da = da.sel(time=init_time)
-            else:
-                da = da.sel(time=input_times)
-            if "level" in da.dims:
-                da = da.sel(level=levels)
-            dims = da.dims[:-2] + ("lat", "lon")
-            data_vars[var] = (dims, regrid_conservative(da.values, w_lat, w_lon))
-            print(f"  {var:28s} {time.time() - t0:5.1f}s")
-        ics = xarray.Dataset(
-                data_vars,
-                coords={"time": input_times, "level": levels, "lat": lat, "lon": lon},
-        )
+        ics = fetch_era5(input_times, era5_vars, task.pressure_levels)
         DATA_DIR.mkdir(exist_ok=True)
         ics.to_netcdf(cache)
 

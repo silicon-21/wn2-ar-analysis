@@ -1,0 +1,213 @@
+"""Plot integrated vapor transport (IVT) from a WeatherNext forecast.
+
+        IVT = (1/g) * | integral_{p_top}^{p_sfc} q * V dp |
+
+where q is specific humidity, V = (u, v) the horizontal wind, and the integral
+runs over the model's pressure levels (1000 -> 50 hPa), using the trapezoid
+rule in pressure (Pa). Levels below the ground are excluded. A level counts as 
+underground where its geopotential is below the surface geopotential.
+
+Reads the outputs of model.py (./data/forecast_*.nc) and the cached ERA5
+initial conditions (./data/era5_1deg_*.nc), which provide t0 and the surface
+geopotential.
+
+Usage:
+    python plot_ivt.py                                  # 2024-02-03T00, 4 steps
+    python plot_ivt.py --init 2024-02-03T12 --steps 8
+"""
+
+import argparse
+import pathlib
+
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import xarray
+
+DATA_DIR = pathlib.Path(__file__).parent / "data"
+FIG_DIR = pathlib.Path(__file__).parent / "figures"
+G = 9.80665  # m s-2
+
+# Plot domain: upper-left (55N, 160W) to lower-right (25N, 105W).
+LAT_MIN, LAT_MAX = 25.0, 55.0
+LON_MIN, LON_MAX = -160.0, -105.0
+
+# 250 kg m-1 s-1 is the conventional AR threshold, so shading starts there.
+# Sequential single-hue (blue) ramp, light -> dark.
+IVT_LEVELS = [250, 300, 400, 500, 600, 700, 800, 1000, 1200]
+IVT_COLORS = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5",
+                            "#256abf", "#1c5cab", "#104281", "#0d366b"]
+
+
+def compute_ivt(ds, surface_geopotential=None):
+    """Returns IVT magnitude and its components (kg m-1 s-1) for `ds`.
+
+    Args:
+        ds: Dataset with specific_humidity, u/v_component_of_wind (and geopotential
+            if `surface_geopotential` is given) on a `level` dim in hPa.
+        surface_geopotential: Optional (lat, lon) surface geopotential (m2 s-2).
+            If given, underground levels are excluded from the integral.
+
+    Returns:
+        Dataset with `ivt`, `ivt_u`, `ivt_v`.
+    """
+    ds = ds.sortby("level", ascending=False)  # surface -> top
+    q = ds["specific_humidity"]
+    qu = q * ds["u_component_of_wind"]
+    qv = q * ds["v_component_of_wind"]
+    if surface_geopotential is not None:
+        above_ground = ds["geopotential"] >= surface_geopotential
+        qu = qu.where(above_ground, 0.0)
+        qv = qv.where(above_ground, 0.0)
+
+    # Pressure decreases upward, so integrate over -p to keep the sign of
+    # the vertical integral from the surface to the top.
+    minus_p = -ds["level"].values.astype(np.float64) * 100.0  # hPa -> Pa
+    ivt_u = qu.assign_coords(level=minus_p).integrate("level") / G
+    ivt_v = qv.assign_coords(level=minus_p).integrate("level") / G
+    return xarray.Dataset({
+            "ivt": np.hypot(ivt_u, ivt_v),
+            "ivt_u": ivt_u,
+            "ivt_v": ivt_v,
+    })
+
+
+def to_plot_domain(da):
+    """Converts lon to [-180, 180) and crops to the plot domain (with margin)."""
+    da = da.assign_coords(lon=((da.lon + 180) % 360) - 180).sortby("lon")
+    return da.sel(lat=slice(LAT_MIN - 2, LAT_MAX + 2),
+                                lon=slice(LON_MIN - 2, LON_MAX + 2))
+
+
+def load_ivt(init_time, steps):
+    """Returns IVT with a `valid_time` dim: t0 (ERA5) followed by the forecast."""
+    forecast = xarray.load_dataset(
+            DATA_DIR / f"forecast_{init_time:%Y%m%dT%H}_{steps}steps.nc")
+    era5 = xarray.load_dataset(DATA_DIR / f"era5_1deg_{init_time:%Y%m%dT%H}.nc")
+    zs = era5["geopotential_at_surface"]
+
+    vars_ = ["specific_humidity", "u_component_of_wind",
+                     "v_component_of_wind", "geopotential"]
+    analysis = era5[vars_].sel(time=init_time).drop_vars("time")
+    fc = forecast[vars_].isel(sample=0, batch=0)
+
+    ivt0 = compute_ivt(analysis, zs).expand_dims(time=[np.timedelta64(0, "ns")])
+    ivt_fc = compute_ivt(fc, zs)
+    ivt = xarray.concat([ivt0, ivt_fc], dim="time")
+    ivt = ivt.assign_coords(
+            valid_time=("time", (init_time + pd.to_timedelta(ivt.time.values)).values))
+    return to_plot_domain(ivt)
+
+
+def plot_panels(panels, suptitle, out_path, site=None, ncols=3):
+    """Plots IVT maps, one panel per (title, frame).
+
+    Args:
+        panels: List of (title, frame) where frame is a Dataset with `ivt`,
+            `ivt_u`, `ivt_v` on (lat, lon), lon in [-180, 180) as returned by
+            `to_plot_domain`.
+        suptitle: Figure title.
+        out_path: Where to save the PNG.
+        site: Optional (lat, lon) to mark; its IVT is reported on each panel.
+        ncols: Panels per row.
+    """
+    n = len(panels)
+    ncols = min(n, ncols)
+    nrows = int(np.ceil(n / ncols))
+    proj = ccrs.PlateCarree()
+    fig, axes = plt.subplots(
+            nrows, ncols, figsize=(5.2 * ncols, 3.6 * nrows + 0.9),
+            subplot_kw={"projection": proj}, squeeze=False, layout="constrained")
+
+    cmap = mcolors.ListedColormap(IVT_COLORS)
+    cmap.set_over("#0a2a54")
+    norm = mcolors.BoundaryNorm(IVT_LEVELS, cmap.N)
+
+    for ax in axes.flat[n:]:
+        ax.set_visible(False)
+    for ax, (title, frame) in zip(axes.flat, panels):
+        ax.set_extent([LON_MIN, LON_MAX, LAT_MIN, LAT_MAX], crs=proj)
+        mesh = ax.pcolormesh(
+                frame.lon, frame.lat, frame.ivt.where(frame.ivt >= IVT_LEVELS[0]),
+                cmap=cmap, norm=norm, transform=proj, shading="nearest")
+        ax.add_feature(cfeature.LAND, facecolor="#f0efec", zorder=0)
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.6, edgecolor="#5f5e5a")
+        ax.add_feature(cfeature.STATES, linewidth=0.3, edgecolor="#a3a29d")
+        ax.add_feature(cfeature.BORDERS, linewidth=0.5, edgecolor="#7d7c77")
+
+        # Transport direction where IVT reaches the AR threshold.
+        sub = frame.isel(lat=slice(None, None, 2), lon=slice(None, None, 2))
+        strong = sub.ivt >= IVT_LEVELS[0]
+        ax.quiver(sub.lon, sub.lat,
+                            sub.ivt_u.where(strong), sub.ivt_v.where(strong),
+                            transform=proj, color="#2b2a27", scale=12000, width=0.0028,
+                            headwidth=3.5)
+
+        gl = ax.gridlines(draw_labels=True, linewidth=0.3, color="#d6d5d0",
+                                            x_inline=False, y_inline=False)
+        gl.top_labels = gl.right_labels = False
+        gl.xlabel_style = gl.ylabel_style = {"size": 8, "color": "#5f5e5a"}
+        ax.set_title(title, fontsize=10, loc="left")
+
+        in_box = frame.ivt.sel(lat=slice(LAT_MIN, LAT_MAX),
+                                                     lon=slice(LON_MIN, LON_MAX))
+        label = f"max {float(in_box.max()):.0f}"
+        if site is not None:
+            site_lat, site_lon = site
+            ax.plot(site_lon, site_lat, marker="o", markersize=6,
+                            markerfacecolor="#e5484d", markeredgecolor="white",
+                            markeredgewidth=1.2, transform=proj, zorder=5)
+            at_site = float(frame.ivt.interp(lat=site_lat, lon=site_lon))
+            label = f"site {at_site:.0f}\n" + label
+        ax.text(0.99, 0.02, label,
+                        transform=ax.transAxes, ha="right", va="bottom", fontsize=8,
+                        color="#2b2a27",
+                        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.8,
+                                    "pad": 2})
+
+    cbar = fig.colorbar(mesh, ax=axes, orientation="horizontal", extend="max",
+                                            shrink=0.6, aspect=40, pad=0.02)
+    cbar.set_label("IVT (kg m$^{-1}$ s$^{-1}$); unshaded below the 250 AR "
+                                 "threshold", fontsize=9)
+    cbar.ax.tick_params(labelsize=8)
+    fig.suptitle(suptitle, fontsize=12)
+
+    out_path.parent.mkdir(exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_ivt(ivt, init_time, out_path):
+    """Plots one map per lead time of a single forecast."""
+    panels = []
+    for i in range(ivt.sizes["time"]):
+        frame = ivt.isel(time=i)
+        lead_h = int(frame.time.values / np.timedelta64(1, "h"))
+        valid = pd.Timestamp(frame.valid_time.values)
+        source = "ERA5 analysis" if lead_h == 0 else f"Forecast +{lead_h}h"
+        panels.append((f"{source}\nvalid {valid:%Y-%m-%d %H}Z", frame))
+    plot_panels(panels,
+                            f"Integrated vapor transport: WeatherNextCyclones_Mini_<2023, "
+                            f"init {init_time:%Y-%m-%d %H}Z", out_path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--init", default="2024-02-03T00",
+                                            help="Initialisation time used for model.py.")
+    parser.add_argument("--steps", type=int, default=4,
+                                            help="Number of 6h steps used for model.py.")
+    args = parser.parse_args()
+    init_time = pd.Timestamp(args.init)
+
+    ivt = load_ivt(init_time, args.steps)
+    out_path = FIG_DIR / f"ivt_{init_time:%Y%m%dT%H}_{args.steps}steps.png"
+    plot_ivt(ivt, init_time, out_path)
+    print(f"Saved {out_path}")
+
+
+if __name__ == "__main__":
+    main()
