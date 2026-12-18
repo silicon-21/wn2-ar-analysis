@@ -9,5 +9,5 @@ This is a pipeline for analyzing the performance of WeatherNext2-Mini (specifica
 
  1. Download the AR event catalog to `/data` from [here](https://cw3e.ucsd.edu/Projects/ARCatalog/csv/eventData/CW3E_ARoutput_370_1225.csv). For now, these are just landfalling ARs at 37.0°N, 122.5°W, but eventually this will be expanded to cover the entire West Coast.
  2. Set up a Python virtual environment
- 3. Run `pip install -r requirements.txt`
+ 3. Run `pip install -r requirements.txt`. **Note: for Python 3.15, CMake must be installed to build `dm-tree` (required by WeatherNext2)**
  4. Profit
