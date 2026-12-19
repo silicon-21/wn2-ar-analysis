@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import io
 import pathlib
 
 import cartopy.crs as ccrs
@@ -25,6 +26,7 @@ import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from PIL import Image, ImageColor
 import xarray
 
 DATA_DIR = pathlib.Path(__file__).parent / "data"
@@ -40,6 +42,7 @@ LON_MIN, LON_MAX = -160.0, -105.0
 IVT_LEVELS = [250, 300, 400, 500, 600, 700, 800, 1000, 1200]
 IVT_COLORS = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5",
                             "#256abf", "#1c5cab", "#104281", "#0d366b"]
+MARKER_COLOR = "#e5484d"  # Coastal IVT maximum.
 
 
 def compute_ivt(ds, surface_geopotential=None):
@@ -102,16 +105,16 @@ def load_ivt(init_time, steps):
     return to_plot_domain(ivt)
 
 
-def plot_panels(panels, suptitle, out_path, site=None, ncols=3):
-    """Plots IVT maps, one panel per (title, frame).
+def draw_panels(panels, suptitle, coast_maxima=None, ncols=3):
+    """Draws IVT maps, one panel per (title, frame), and returns the figure.
 
     Args:
         panels: List of (title, frame) where frame is a Dataset with `ivt`,
             `ivt_u`, `ivt_v` on (lat, lon), lon in [-180, 180) as returned by
             `to_plot_domain`.
         suptitle: Figure title.
-        out_path: Where to save the PNG.
-        site: Optional (lat, lon) to mark; its IVT is reported on each panel.
+        coast_maxima: Optional list with one entry per panel: the (lat, lon, ivt)
+            of the coastal IVT maximum to mark and report, or None.
         ncols: Panels per row.
     """
     n = len(panels)
@@ -128,7 +131,8 @@ def plot_panels(panels, suptitle, out_path, site=None, ncols=3):
 
     for ax in axes.flat[n:]:
         ax.set_visible(False)
-    for ax, (title, frame) in zip(axes.flat, panels):
+    coast_maxima = coast_maxima or [None] * n
+    for ax, (title, frame), coast_max in zip(axes.flat, panels, coast_maxima):
         ax.set_extent([LON_MIN, LON_MAX, LAT_MIN, LAT_MAX], crs=proj)
         mesh = ax.pcolormesh(
                 frame.lon, frame.lat, frame.ivt.where(frame.ivt >= IVT_LEVELS[0]),
@@ -155,15 +159,14 @@ def plot_panels(panels, suptitle, out_path, site=None, ncols=3):
         in_box = frame.ivt.sel(lat=slice(LAT_MIN, LAT_MAX),
                                                      lon=slice(LON_MIN, LON_MAX))
         label = f"max {float(in_box.max()):.0f}"
-        if site is not None:
-            site_lat, site_lon = site
-            ax.plot(site_lon, site_lat, marker="o", markersize=6,
-                            markerfacecolor="#e5484d", markeredgecolor="white",
+        if coast_max is not None:
+            lat, lon, value = coast_max
+            ax.plot(lon, lat, marker="o", markersize=7,
+                            markerfacecolor=MARKER_COLOR, markeredgecolor="white",
                             markeredgewidth=1.2, transform=proj, zorder=5)
-            at_site = float(frame.ivt.interp(lat=site_lat, lon=site_lon))
-            label = f"site {at_site:.0f}\n" + label
-        ax.text(0.99, 0.02, label,
-                        transform=ax.transAxes, ha="right", va="bottom", fontsize=8,
+            label = f"coast max {value:.0f} at {lat:.0f}\N{DEGREE SIGN}N\nbox " + label
+        ax.text(0.99, 0.98, label,
+                        transform=ax.transAxes, ha="right", va="top", fontsize=8,
                         color="#2b2a27",
                         bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.8,
                                     "pad": 2})
@@ -174,10 +177,37 @@ def plot_panels(panels, suptitle, out_path, site=None, ncols=3):
                                  "threshold", fontsize=9)
     cbar.ax.tick_params(labelsize=8)
     fig.suptitle(suptitle, fontsize=12)
+    return fig
+
+
+def save_gif(figures, out_path, seconds_per_frame=1.0, dpi=100):
+    """Saves an iterable of same-sized figures as a looping GIF, closing each."""
+    images = []
+    for fig in figures:
+        buffer = io.BytesIO()
+        fig.savefig(buffer, format="png", dpi=dpi)
+        plt.close(fig)
+        images.append(Image.open(buffer).convert("RGB"))
+
+    # GIFs hold 256 colours. Use one palette for all frames, so that colours
+    # don't shift from frame to frame, and reserve entries for the ones that carry
+    # meaning: small areas such as the marker would otherwise lose theirs.
+    width, height = images[0].size
+    stacked = Image.new("RGB", (width, height * len(images)))
+    for i, image in enumerate(images):
+        stacked.paste(image, (0, i * height))
+    reserved = [channel for color in ["white", MARKER_COLOR, *IVT_COLORS]
+                            for channel in ImageColor.getrgb(color)]
+    num_free = 256 - len(reserved) // 3
+    free = stacked.quantize(num_free, dither=Image.Dither.NONE).getpalette()
+    palette = Image.new("P", (1, 1))
+    palette.putpalette(reserved + free[:3 * num_free])
+    images = [image.quantize(palette=palette, dither=Image.Dither.NONE)
+                        for image in images]
 
     out_path.parent.mkdir(exist_ok=True)
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    images[0].save(out_path, save_all=True, append_images=images[1:],
+                                  duration=int(seconds_per_frame * 1000), loop=0)
 
 
 def plot_ivt(ivt, init_time, out_path):
@@ -189,9 +219,12 @@ def plot_ivt(ivt, init_time, out_path):
         valid = pd.Timestamp(frame.valid_time.values)
         source = "ERA5 analysis" if lead_h == 0 else f"Forecast +{lead_h}h"
         panels.append((f"{source}\nvalid {valid:%Y-%m-%d %H}Z", frame))
-    plot_panels(panels,
+    fig = draw_panels(panels,
                             f"Integrated vapor transport: WeatherNextCyclones_Mini_<2023, "
-                            f"init {init_time:%Y-%m-%d %H}Z", out_path)
+                            f"init {init_time:%Y-%m-%d %H}Z")
+    out_path.parent.mkdir(exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
 
 
 def main():
