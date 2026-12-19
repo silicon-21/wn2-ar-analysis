@@ -8,8 +8,9 @@ For one AR event from the CW3E AR catalogue at 37.5N, 122.5W
     3. Compute IVT every 6h over the event, for the forecasts and for ERA5
        (the same way, on the same 13 levels and 1 deg grid, so they compare like
        for like).
-    4. At each of those times, find the max IVT along the US West Coast and its
-       latitude.
+    4. At each of those times, compare three measures along the US West Coast:
+       the max IVT (strength), the IVT-weighted mean latitude of the AR (position)
+       and how much of its stretch of coast the forecast gets right (overlap).
 
 Forecasts are initialised exactly N days before the max, so one step is valid
 exactly at the max. The other steps are 6h apart from there, and the event
@@ -18,10 +19,9 @@ the first at or after its end. Initialisation times are therefore not always
 00/06/12/18Z, the synoptic hours the model was trained from.
 
 Outputs, for an event with max IVT at <max>:
-    figures/ar_<max>_ivt.gif             IVT maps over the event, coastal max marked
-    figures/ar_<max>_coast_max.png       time series of the coastal max IVT and its
-                                         latitude
-    data/ar_<max>_coast_max.csv          the same time series as a table
+    figures/ar_<max>_ivt.gif             IVT maps over the event, AR position marked
+    figures/ar_<max>_coast_max.png       time series of the three measures
+    data/ar_<max>_coast_max.csv          the same as a table, plus where the max is
 
 IVT is cached in ./data, so re-running only redoes what's missing:
     ivt_fc_<init>_<steps>steps.nc   forecast IVT, all lead times, global
@@ -53,13 +53,13 @@ WEST_COAST = {
     41: -124, 42: -124, 43: -124, 44: -124, 45: -124, 46: -124, 47: -124, 48: -125,
 }
 
-# Line style per source: (colour, marker, latitude offset). Colours are from the
-# colourblind-safe Okabe-Ito palette; a lead keeps its style whichever leads are
-# plotted. Latitudes are whole degrees, so lines often coincide: they are drawn
-# offset by a fraction of a degree to keep them all visible.
-ERA5_STYLE = ("#1a1a19", "o", 0.0)
-LEAD_STYLES = {1: ("#0072B2", "s", 0.14), 3: ("#E69F00", "^", -0.14),
-               5: ("#009E73", "D", 0.28), 7: ("#CC79A7", "v", -0.28)}
+AR_THRESHOLD = 250.0  # IVT (kg m-1 s-1) above which a coastal cell counts as AR.
+
+# Line style per source: (colour, marker). Colours are from the colourblind-safe
+# Okabe-Ito palette; a lead keeps its style whichever leads are plotted.
+ERA5_STYLE = ("#1a1a19", "o")
+LEAD_STYLES = {1: ("#0072B2", "s"), 3: ("#E69F00", "^"),
+               5: ("#009E73", "D"), 7: ("#CC79A7", "v")}
 
 IVT_INPUT_VARS = ("specific_humidity", "u_component_of_wind",
                                     "v_component_of_wind", "geopotential")
@@ -138,28 +138,59 @@ def event_times(event):
     return pd.date_range(max_time - before * step, max_time + after * step, freq=step)
 
 
-def coastal_max(ivt):
-    """Returns the max IVT along WEST_COAST and where it is, for each time.
+def coastal_ivt(ivt):
+    """Returns IVT along WEST_COAST as a DataFrame (valid time x latitude).
 
-    Args:
-        ivt: Dataset with `ivt` on (valid_time, lat, lon), lon in [0, 360).
-
-    Returns:
-        DataFrame indexed by valid time with columns lat, lon and ivt. All are NaN
-        at times without data.
+    `ivt` is a dataset with `ivt` on (valid_time, lat, lon), lon in [0, 360).
     """
     lats = np.array(list(WEST_COAST))
     lons = np.array(list(WEST_COAST.values()))
     coast = ivt["ivt"].sel(lat=xarray.DataArray(lats, dims="point"),
                            lon=xarray.DataArray(lons % 360, dims="point"))
-    values = coast.transpose("valid_time", "point").values
-    best = np.where(np.isnan(values), -np.inf, values).argmax(axis=1)
-    result = pd.DataFrame(
-        {"lat": lats[best], "lon": lons[best],
-         "ivt": values[np.arange(len(values)), best]},
-        index=pd.DatetimeIndex(ivt["valid_time"].values, name="valid_time"),
-    )
-    return result.where(result["ivt"].notna())
+    return pd.DataFrame(
+        coast.transpose("valid_time", "point").values, columns=lats,
+        index=pd.DatetimeIndex(ivt["valid_time"].values, name="valid_time"))
+
+
+def coastal_overlap(forecast, observed):
+    """Returns how much of the AR's stretch of coast a forecast gets right.
+
+    The score is the number of coastal cells with IVT above AR_THRESHOLD in both,
+    divided by the number above it in either: 1 is a perfect match and 0 is no cell
+    in common, as for a missed AR or a false alarm. It is NaN where neither has an
+    AR at the coast, or either has no data. Both arguments are from `coastal_ivt`.
+    """
+    in_forecast, in_observed = forecast > AR_THRESHOLD, observed > AR_THRESHOLD
+    both = (in_forecast & in_observed).sum(axis=1)
+    either = (in_forecast | in_observed).sum(axis=1)
+    has_data = forecast.notna().all(axis=1) & observed.notna().all(axis=1)
+    return (both / either.where(either > 0)).where(has_data)
+
+
+def coastal_summary(coast, observed=None):
+    """Summarises coastal IVT, from `coastal_ivt`, for each time.
+
+    Returns a DataFrame indexed by valid time, NaN at times without data, with
+        ivt, lat, lon: the max IVT and where it is.
+        mean_lat: mean latitude of the coastal cells, weighted by how far their IVT
+            exceeds AR_THRESHOLD; NaN where none does. Weighting by the excess rather
+            than by IVT itself keeps background IVT from pulling the mean towards the
+            middle of the coast, and a cell that just crosses the threshold from
+            making it jump. If separate bands reach the coast at once, the mean falls
+            between them.
+        overlap: `coastal_overlap` with `observed`; NaN if that isn't given.
+    """
+    has_data = coast.notna().all(axis=1)
+    max_lat = coast.fillna(-np.inf).idxmax(axis=1)
+    excess = (coast - AR_THRESHOLD).clip(lower=0)
+    total = excess.sum(axis=1)
+    return pd.DataFrame({
+        "lat": max_lat,
+        "lon": max_lat.map(WEST_COAST),
+        "ivt": coast.max(axis=1),
+        "mean_lat": (excess * coast.columns).sum(axis=1) / total.where(total > 0),
+        "overlap": np.nan if observed is None else coastal_overlap(coast, observed),
+    }).where(has_data)
 
 
 def source_name(lead):
@@ -167,10 +198,11 @@ def source_name(lead):
     return "ERA5" if lead is None else f"{lead}-day forecast"
 
 
-def draw_event_frames(ivt, maxima, max_time):
+def draw_event_frames(ivt, summaries, max_time):
     """Yields one figure of IVT maps (ERA5 and each forecast) per valid time.
 
-    `ivt` and `maxima` are keyed by lead in days, None being ERA5.
+    `ivt` and `summaries` are keyed by lead in days, None being ERA5. The marker is
+    the IVT-weighted mean latitude, placed on the coast.
     """
     for valid_time in ivt[None]["valid_time"].values:
         valid = pd.Timestamp(valid_time)
@@ -185,35 +217,42 @@ def draw_event_frames(ivt, maxima, max_time):
                          f"init {init:%Y-%m-%d %H}Z "
                          + (f"(+{hours}h)" if hours > 0 else "(not started)"))
             panels.append((title, plot_ivt.to_plot_domain(ds.sel(valid_time=valid_time))))
-            row = maxima[lead].loc[valid]
-            marks.append(None if np.isnan(row["ivt"])
-                         else (row["lat"], row["lon"], row["ivt"]))
+            row = summaries[lead].loc[valid]
+            if np.isnan(row["ivt"]):
+                marks.append(None)
+                continue
+            text = f"coast max {row['ivt']:.0f}"
+            if np.isnan(row["mean_lat"]):
+                marks.append((None, f"no AR at the coast\n{text}"))
+            else:
+                lon = np.interp(row["mean_lat"], list(WEST_COAST),
+                                list(WEST_COAST.values()))
+                marks.append(((row["mean_lat"], lon),
+                              f"AR at {row['mean_lat']:.1f}\N{DEGREE SIGN}N\n{text}"))
         offset = (valid - max_time) // pd.Timedelta(hours=1)
         when = f"{offset:+d}h from event max" if offset else "event max"
         yield plot_ivt.draw_panels(
             panels,
             f"IVT valid {valid:%Y-%m-%d %H}Z ({when}): "
             "ERA5 vs WeatherNextCyclones_Mini_<2023",
-            coast_maxima=marks)
+            marks=marks)
 
 
-def plot_coastal_max(maxima, event, out_path):
-    """Plots time series of the coastal max IVT and of its latitude."""
-    fig, (ax_ivt, ax_lat) = plt.subplots(
-        2, 1, figsize=(9, 8), sharex=True, layout="constrained")
-    for ax, column in ((ax_ivt, "ivt"), (ax_lat, "lat")):
+def plot_summaries(summaries, event, out_path):
+    """Plots the coastal max IVT, the AR's mean latitude and the overlap score."""
+    fig, (ax_ivt, ax_lat, ax_overlap) = plt.subplots(
+        3, 1, figsize=(9, 11), sharex=True, layout="constrained")
+    for ax, column in ((ax_ivt, "ivt"), (ax_lat, "mean_lat"), (ax_overlap, "overlap")):
         ax.axvspan(event["Start Date"], event["End Date"], color="#f0efec", zorder=0,
                    label="AR at 37.5\N{DEGREE SIGN}N (CW3E)")
         ax.axvline(event["Max Date"], color="#a3a29d", linewidth=1, linestyle=":",
                    zorder=1)
-        for lead, df in maxima.items():
-            color, marker, lat_offset = (
-                ERA5_STYLE if lead is None
-                else LEAD_STYLES.get(lead, (None, "x", 0.0)))
-            y = df[column] + (lat_offset if column == "lat" else 0.0)
-            ax.plot(df.index, y, color=color, marker=marker,
+        for lead, df in summaries.items():
+            color, marker = (ERA5_STYLE if lead is None
+                             else LEAD_STYLES.get(lead, (None, "x")))
+            ax.plot(df.index, df[column], color=color, marker=marker,
                     markersize=7, markeredgecolor="white", markeredgewidth=0.8,
-                    linewidth=3 if lead is None else 1.8,
+                    linewidth=3 if lead is None else 1.8, clip_on=False,
                     zorder=2 if lead is None else 3, label=source_name(lead))
         ax.grid(axis="y", color="#e4e3df", linewidth=0.6)
         ax.spines[["top", "right"]].set_visible(False)
@@ -221,11 +260,16 @@ def plot_coastal_max(maxima, event, out_path):
     ax_ivt.set_title("Max IVT along the US West Coast", loc="left", fontsize=11)
     ax_ivt.set_ylabel("IVT (kg m$^{-1}$ s$^{-1}$)")
     ax_ivt.set_ylim(bottom=0)
-    ax_lat.set_title("Max IVT Latitude", loc="left", fontsize=11)
+    ax_lat.set_title("IVT-weighted mean latitude of the AR at the coast (weight: IVT "
+                     f"above {AR_THRESHOLD:.0f}; blank if none)", loc="left", fontsize=11)
     ax_lat.set_ylabel("Latitude (\N{DEGREE SIGN}N)")
     ax_lat.set_ylim(min(WEST_COAST) - 0.5, max(WEST_COAST) + 0.5)
-    ax_lat.set_xticks(maxima[None].index)
-    ax_lat.xaxis.set_major_formatter(mdates.DateFormatter("%b %d\n%HZ"))
+    ax_overlap.set_title("Coast-wide score: overlap with ERA5 of the coast under the AR "
+                         f"(IVT above {AR_THRESHOLD:.0f})", loc="left", fontsize=11)
+    ax_overlap.set_ylabel("Overlap (0 = none, 1 = exact)")
+    ax_overlap.set_ylim(0, 1)
+    ax_overlap.set_xticks(summaries[None].index)
+    ax_overlap.xaxis.set_major_formatter(mdates.DateFormatter("%b %d\n%HZ"))
     fig.legend(*ax_ivt.get_legend_handles_labels(), loc="outside lower center",
                ncols=3, frameon=False)
     fig.suptitle(f"AR event of {event['Max Date']:%Y-%m-%d}: ERA5 vs "
@@ -267,13 +311,18 @@ def main():
         ivt[lead] = (forecast.swap_dims(time="valid_time").drop_vars("time")
                      .reindex(valid_time=times))
 
-    maxima = {lead: coastal_max(ds) for lead, ds in ivt.items()}
-    table = pd.concat({source_name(lead): df for lead, df in maxima.items()},
+    coasts = {lead: coastal_ivt(ds) for lead, ds in ivt.items()}
+    summaries = {lead: coastal_summary(coast, None if lead is None else coasts[None])
+                 for lead, coast in coasts.items()}
+    table = pd.concat({source_name(lead): df for lead, df in summaries.items()},
                       names=["source"])
-    for column, title in (("ivt", "Max IVT along the coast (kg m-1 s-1)"),
-                          ("lat", "Max IVT Latitude (deg N)")):
+    for column, title, decimals in (
+            ("ivt", "Max IVT along the coast (kg m-1 s-1)", 0),
+            ("mean_lat", "IVT-weighted mean latitude (deg N)", 1),
+            ("overlap", "Coast-wide score: overlap with ERA5 (0 to 1)", 2)):
         print(f"\n{title}")
-        print(table[column].unstack("source", sort=False).round(0).to_string())
+        print(table[column].unstack("source", sort=False).dropna(axis=1, how="all")
+              .round(decimals).to_string())
 
     stem = f"ar_{max_time:%Y%m%dT%H}"
     outputs = {
@@ -282,8 +331,8 @@ def main():
         "gif": plot_ivt.FIG_DIR / f"{stem}_ivt.gif",
     }
     table.to_csv(outputs["csv"])
-    plot_coastal_max(maxima, event, outputs["series"])
-    plot_ivt.save_gif(draw_event_frames(ivt, maxima, max_time), outputs["gif"])
+    plot_summaries(summaries, event, outputs["series"])
+    plot_ivt.save_gif(draw_event_frames(ivt, summaries, max_time), outputs["gif"])
     print()
     for path in outputs.values():
         print(f"Saved {path}")

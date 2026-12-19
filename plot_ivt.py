@@ -42,7 +42,7 @@ LON_MIN, LON_MAX = -160.0, -105.0
 IVT_LEVELS = [250, 300, 400, 500, 600, 700, 800, 1000, 1200]
 IVT_COLORS = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5",
                             "#256abf", "#1c5cab", "#104281", "#0d366b"]
-MARKER_COLOR = "#e5484d"  # Coastal IVT maximum.
+MARKER_COLOR = "#e5484d"  # Position of the AR at the coast.
 
 
 def compute_ivt(ds, surface_geopotential=None):
@@ -105,7 +105,7 @@ def load_ivt(init_time, steps):
     return to_plot_domain(ivt)
 
 
-def draw_panels(panels, suptitle, coast_maxima=None, ncols=3):
+def draw_panels(panels, suptitle, marks=None, ncols=3):
     """Draws IVT maps, one panel per (title, frame), and returns the figure.
 
     Args:
@@ -113,8 +113,9 @@ def draw_panels(panels, suptitle, coast_maxima=None, ncols=3):
             `ivt_u`, `ivt_v` on (lat, lon), lon in [-180, 180) as returned by
             `to_plot_domain`.
         suptitle: Figure title.
-        coast_maxima: Optional list with one entry per panel: the (lat, lon, ivt)
-            of the coastal IVT maximum to mark and report, or None.
+        marks: Optional list with one entry per panel: None, or (point, text) with
+            the (lat, lon) to mark (None for no marker) and a line for the corner
+            label.
         ncols: Panels per row.
     """
     n = len(panels)
@@ -131,8 +132,8 @@ def draw_panels(panels, suptitle, coast_maxima=None, ncols=3):
 
     for ax in axes.flat[n:]:
         ax.set_visible(False)
-    coast_maxima = coast_maxima or [None] * n
-    for ax, (title, frame), coast_max in zip(axes.flat, panels, coast_maxima):
+    marks = marks or [None] * n
+    for ax, (title, frame), mark in zip(axes.flat, panels, marks):
         ax.set_extent([LON_MIN, LON_MAX, LAT_MIN, LAT_MAX], crs=proj)
         mesh = ax.pcolormesh(
                 frame.lon, frame.lat, frame.ivt.where(frame.ivt >= IVT_LEVELS[0]),
@@ -158,13 +159,16 @@ def draw_panels(panels, suptitle, coast_maxima=None, ncols=3):
 
         in_box = frame.ivt.sel(lat=slice(LAT_MIN, LAT_MAX),
                                                      lon=slice(LON_MIN, LON_MAX))
+        if in_box.isnull().all():
+            continue  # No data, e.g. a forecast that hasn't started: nothing to report.
         label = f"max {float(in_box.max()):.0f}"
-        if coast_max is not None:
-            lat, lon, value = coast_max
-            ax.plot(lon, lat, marker="o", markersize=7,
-                            markerfacecolor=MARKER_COLOR, markeredgecolor="white",
-                            markeredgewidth=1.2, transform=proj, zorder=5)
-            label = f"coast max {value:.0f} at {lat:.0f}\N{DEGREE SIGN}N\nbox " + label
+        if mark is not None:
+            point, text = mark
+            label = f"{text}\nbox {label}"
+            if point is not None:
+                ax.plot(point[1], point[0], marker="o", markersize=7,
+                                markerfacecolor=MARKER_COLOR, markeredgecolor="white",
+                                markeredgewidth=1.2, transform=proj, zorder=5)
         ax.text(0.99, 0.98, label,
                         transform=ax.transAxes, ha="right", va="top", fontsize=8,
                         color="#2b2a27",
