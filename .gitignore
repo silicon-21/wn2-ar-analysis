@@ -1,3 +1,8 @@
-data/
+# Data isn't tracked, except the figures in each event's folder.
+data/*
+!data/*/
+data/*/*
+!data/*/*.png
+!data/*/*.gif
 __pycache__/
 .venv/

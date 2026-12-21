@@ -191,7 +191,37 @@ def fetch_era5(times, variables, levels):
     )
 
 
-def fetch_era5_inputs(init_time, task, num_steps):
+def save_netcdf(ds, path):
+    """Saves `ds` so that `path` only ever exists complete, even if interrupted."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    ds.to_netcdf(partial)
+    partial.replace(path)
+
+
+def initial_conditions_path(init_time, cache_dir=DATA_DIR):
+    """Returns where `fetch_initial_conditions` caches its result."""
+    return cache_dir / f"era5_1deg_{init_time:%Y%m%dT%H}.nc"
+
+
+def fetch_initial_conditions(init_time, task, cache_dir=DATA_DIR):
+    """Returns the model's input frames (t0 - 6h, t0) from ERA5, with caching."""
+    cache = initial_conditions_path(init_time, cache_dir)
+    if cache.exists():
+        return xarray.load_dataset(cache)
+    input_times = pd.date_range(
+            end=init_time, periods=pd.Timedelta(task.input_duration) // STEP,
+            freq=STEP)
+    era5_vars = [v for v in task.input_variables
+                             if v not in task.forcing_variables]
+    print(f"Fetching ERA5 {list(input_times.strftime('%Y-%m-%dT%H'))} "
+                "from ARCO-ERA5 ...")
+    ics = fetch_era5(input_times, era5_vars, task.pressure_levels)
+    save_netcdf(ics, cache)
+    return ics
+
+
+def fetch_era5_inputs(init_time, task, num_steps, cache_dir=DATA_DIR):
     """Builds the model's input dataset from ARCO-ERA5 at 1 deg.
 
     Returns a dataset with dims (batch, time, level, lat, lon), where the time
@@ -199,27 +229,12 @@ def fetch_era5_inputs(init_time, task, num_steps):
     frames. Target frames are NaN: only their coordinates are used, as a
     template for the predictions and to compute the forcings.
 
-    The regridded initial conditions are cached in ./data.
+    The regridded initial conditions are cached in `cache_dir`.
     """
     init_time = pd.Timestamp(init_time)
-    input_times = pd.date_range(
-            end=init_time, periods=pd.Timedelta(task.input_duration) // STEP,
-            freq=STEP)
+    ics = fetch_initial_conditions(init_time, task, cache_dir)
     all_times = pd.date_range(
-            input_times[0], periods=len(input_times) + num_steps, freq=STEP)
-
-    era5_vars = [v for v in task.input_variables
-                             if v not in task.forcing_variables]
-
-    cache = DATA_DIR / f"era5_1deg_{init_time:%Y%m%dT%H}.nc"
-    if cache.exists():
-        ics = xarray.load_dataset(cache)
-    else:
-        print(f"Fetching ERA5 {list(input_times.strftime('%Y-%m-%dT%H'))} "
-                    "from ARCO-ERA5 ...")
-        ics = fetch_era5(input_times, era5_vars, task.pressure_levels)
-        DATA_DIR.mkdir(exist_ok=True)
-        ics.to_netcdf(cache)
+            ics.time.values[0], periods=ics.sizes["time"] + num_steps, freq=STEP)
 
     # Pad the time axis with NaN target frames and add the variables the model
     # predicts but doesn't take as input (precipitation, cyclone fields).
@@ -246,19 +261,12 @@ def fetch_era5_inputs(init_time, task, num_steps):
 # -----------------------------------------------------------------------------
 
 
-def run_forecast(config, ckpt, dataset, num_steps, num_members=1, seed=0):
-    """Rolls the model out and returns the predictions.
+def build_forward(config, ckpt):
+    """Returns the model's one-step function, for `run_forecast`.
 
-    Predictions have dims (sample, batch, time, [level,] lat, lon), with `time`
-    as lead time from t0. Each ensemble member (`sample`) uses a different noise
-    seed; the model is an FGN, so members differ only through that noise.
+    It is compiled the first time it runs. Share one between forecasts: compiling
+    again for each one takes time and memory.
     """
-    inputs, targets, forcings = data_utils.extract_inputs_targets_forcings(
-            dataset,
-            target_lead_times=slice(STEP, num_steps * STEP),
-            **dataclasses.asdict(config.task),
-    )
-
     inference_config = fgn.PredictorConfig(
             task=config.task,
             predictor_constructor=config.predictor_constructor,
@@ -276,15 +284,31 @@ def run_forecast(config, ckpt, dataset, num_steps, num_members=1, seed=0):
 
     forward_jitted = jax.jit(
             lambda rng, i, t, f: forward.apply(ckpt.params, rng, i, t, f))
+    return xarray_jax.pmap(forward_jitted, dim="sample")
+
+
+def run_forecast(forward, task, dataset, num_steps, num_members=1, seed=0):
+    """Rolls the model out and returns the predictions.
+
+    `forward` is from `build_forward` and `dataset` from `fetch_era5_inputs`.
+    Predictions have dims (sample, batch, time, [level,] lat, lon), with `time`
+    as lead time from t0. Each ensemble member (`sample`) uses a different noise
+    seed; the model is an FGN, so members differ only through that noise.
+    """
+    inputs, targets, forcings = data_utils.extract_inputs_targets_forcings(
+            dataset,
+            target_lead_times=slice(STEP, num_steps * STEP),
+            **dataclasses.asdict(task),
+    )
+
     devices = jax.local_devices()[:num_members]
-    forward_pmap = xarray_jax.pmap(forward_jitted, dim="sample")
 
     rng = jax.random.PRNGKey(seed)
     rngs = np.stack([jax.random.fold_in(rng, i) for i in range(num_members)])
 
     chunks = []
     for chunk in rollout.chunked_prediction_generator_multiple_runs(
-            predictor_fn=forward_pmap,
+            predictor_fn=forward,
             rngs=rngs,
             inputs=inputs,
             targets_template=targets * np.nan,
@@ -345,7 +369,8 @@ def main():
 
     print(f"Running {args.steps} x 6h steps from {init_time} ...")
     t0 = time.time()
-    predictions = run_forecast(config, ckpt, dataset, args.steps, args.members)
+    predictions = run_forecast(build_forward(config, ckpt), config.task, dataset,
+                                                         args.steps, args.members)
     print(f"Forecast took {time.time() - t0:.0f}s")
 
     describe_outputs(predictions)

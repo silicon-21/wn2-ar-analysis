@@ -1,6 +1,6 @@
-"""Forecast vs reanalysis IVT over the duration of an observed AR event.
+"""Forecast vs reanalysis IVT over the duration of observed AR events.
 
-For one AR event from the CW3E AR catalogue at 37.5N, 122.5W
+For each AR event, from the CW3E AR catalogue at 37.5N, 122.5W
 (./data/CW3E_ARoutput_375_1225.csv):
     1. Initialise WeatherNextCyclones_Mini_<2023 from ERA5 1, 3, 5 and 7 days
        before the event's time of max IVT.
@@ -18,22 +18,39 @@ exactly at the max. The other steps are 6h apart from there, and the event
 the first at or after its end. Initialisation times are therefore not always
 00/06/12/18Z, the synoptic hours the model was trained from.
 
-Outputs, for an event with max IVT at <max>:
-    figures/ar_<max>_ivt.gif             IVT maps over the event, AR position marked
-    figures/ar_<max>_coast_max.png       time series of the three measures
-    data/ar_<max>_coast_max.csv          the same as a table, plus where the max is
+Each event has its own folder, ./data/<start>/, named after the event's start
+(e.g. 20230104T10). For an event with max IVT at <max>, the outputs are:
+    ar_<max>_ivt.gif                IVT maps over the event, AR position marked
+    ar_<max>_coast_max.png          time series of the three measures
+    ar_<max>_coast_max.csv          the same as a table, plus where the max is
 
-IVT is cached in ./data, so re-running only redoes what's missing:
+With several events, their scores are also summarised by lead time, for the events
+that start from <first> to <last>:
+    summary/ar_<first>_to_<last>.csv    each event's scores, one row per lead
+    summary/ar_<first>_to_<last>.png    the three measures against lead time
+
+The data behind each event is cached in its folder too, so re-running only redoes what's missing:
+    era5_1deg_<init>.nc             ERA5 initial conditions of a forecast
     ivt_fc_<init>_<steps>steps.nc   forecast IVT, all lead times, global
     ivt_era5_<time>.nc              ERA5 IVT at one time, global
+
+ERA5 is downloaded in the background, in the order it's needed, while the model
+runs.
 
 Usage:
     python analysis.py                          # event peaking on 2024-02-04
     python analysis.py --event 2024020416 --leads 1 3
+    python analysis.py --since 2023-01-01 --until 2023-03-31    # by event start
 """
 
 import argparse
+import concurrent.futures
+import contextlib
+import io
+import multiprocessing
+import sys
 import time
+import traceback
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -87,25 +104,83 @@ def find_event(events, when):
     return match.iloc[0]
 
 
+def event_dir(event):
+    """Returns the folder for the event's files, named after its start."""
+    return model.DATA_DIR / f"{event['Start Date']:%Y%m%dT%H}"
+
+
+def _run_download(fetch, *args):
+    """Runs `fetch`, which caches its result, quietly; returns the seconds taken."""
+    t0 = time.time()
+    with contextlib.redirect_stdout(io.StringIO()):
+        fetch(*args)
+    return time.time() - t0
+
+
+class Downloader:
+    """Fills cache files in the background, one at a time, in the order submitted.
+
+    It uses a process rather than a thread because the NetCDF library can't safely
+    be used from two threads at once.
+    """
+
+    def __init__(self):
+        self._pool = concurrent.futures.ProcessPoolExecutor(
+            1, mp_context=multiprocessing.get_context("spawn"))
+        self._futures = {}
+        self.download_seconds = self.wait_seconds = 0.0
+
+    def submit(self, path, fetch, *args):
+        """Queues `fetch(*args)`, which must create `path`, unless it exists."""
+        if not path.exists():
+            self._futures[path] = self._pool.submit(_run_download, fetch, *args)
+
+    def wait(self, path):
+        """Waits until `path` is downloaded, if it was queued; raises if it failed."""
+        future = self._futures.pop(path, None)
+        if future is None:
+            return
+        t0 = time.time()
+        seconds = future.result()
+        waited = time.time() - t0
+        self.download_seconds += seconds
+        self.wait_seconds += waited
+        print(f"Downloaded {path.name} in {seconds:.0f}s (waited {waited:.0f}s)")
+
+    def close(self):
+        """Stops, dropping downloads that haven't started."""
+        self._pool.shutdown(cancel_futures=True)
+
+
 def _ivt_from_state(ds, surface_geopotential):
     """IVT (ivt, ivt_u, ivt_v) from a dataset with IVT_INPUT_VARS."""
     return plot_ivt.compute_ivt(ds[list(IVT_INPUT_VARS)], surface_geopotential)
 
 
-def forecast_ivt(config, ckpt, init_time, num_steps):
+def forecast_ivt_path(init_time, num_steps, cache_dir):
+    """Returns where `forecast_ivt` caches its result."""
+    return cache_dir / f"ivt_fc_{init_time:%Y%m%dT%H}_{num_steps}steps.nc"
+
+
+def era5_ivt_path(valid_time, cache_dir):
+    """Returns where `era5_ivt` caches its result."""
+    return cache_dir / f"ivt_era5_{valid_time:%Y%m%dT%H}.nc"
+
+
+def forecast_ivt(forward, task, init_time, num_steps, cache_dir):
     """Runs the model from `init_time` and returns IVT for every lead time.
 
     The result has dims (time, lat, lon), `time` being lead time, plus a
-    `valid_time` coordinate. It is cached in ./data.
+    `valid_time` coordinate. It is cached in `cache_dir`.
     """
-    cache = model.DATA_DIR / f"ivt_fc_{init_time:%Y%m%dT%H}_{num_steps}steps.nc"
+    cache = forecast_ivt_path(init_time, num_steps, cache_dir)
     if cache.exists():
         return xarray.load_dataset(cache)
 
-    dataset = model.fetch_era5_inputs(init_time, config.task, num_steps)
+    dataset = model.fetch_era5_inputs(init_time, task, num_steps, cache_dir)
     print(f"Running {num_steps} x 6h steps from {init_time} ...")
     t0 = time.time()
-    predictions = model.run_forecast(config, ckpt, dataset, num_steps)
+    predictions = model.run_forecast(forward, task, dataset, num_steps)
     print(f"Forecast took {time.time() - t0:.0f}s")
 
     ivt = _ivt_from_state(predictions.isel(sample=0, batch=0),
@@ -113,20 +188,20 @@ def forecast_ivt(config, ckpt, init_time, num_steps):
     ivt = ivt.assign_coords(
             valid_time=("time", (init_time + pd.to_timedelta(ivt.time.values)).values))
     ivt.attrs["init_time"] = str(init_time)
-    ivt.to_netcdf(cache)
+    model.save_netcdf(ivt, cache)
     return ivt
 
 
-def era5_ivt(valid_time, levels):
-    """Returns ERA5 IVT (lat, lon) at `valid_time`, cached in ./data."""
-    cache = model.DATA_DIR / f"ivt_era5_{valid_time:%Y%m%dT%H}.nc"
+def era5_ivt(valid_time, levels, cache_dir):
+    """Returns ERA5 IVT (lat, lon) at `valid_time`, cached in `cache_dir`."""
+    cache = era5_ivt_path(valid_time, cache_dir)
     if cache.exists():
         return xarray.load_dataset(cache)
     print(f"Fetching ERA5 at {valid_time} for observed IVT ...")
     era5 = model.fetch_era5(
             [valid_time], IVT_INPUT_VARS + ("geopotential_at_surface",), levels)
     ivt = _ivt_from_state(era5.isel(time=0), era5["geopotential_at_surface"])
-    ivt.to_netcdf(cache)
+    model.save_netcdf(ivt, cache)
     return ivt
 
 
@@ -136,6 +211,12 @@ def event_times(event):
     before = int(np.ceil((max_time - event["Start Date"]) / step))
     after = int(np.ceil((event["End Date"] - max_time) / step))
     return pd.date_range(max_time - before * step, max_time + after * step, freq=step)
+
+
+def forecast_window(event, lead):
+    """Returns (init_time, num_steps) of the forecast from `lead` days before max."""
+    init_time = event["Max Date"] - pd.Timedelta(days=lead)
+    return init_time, int((event_times(event)[-1] - init_time) / model.STEP)
 
 
 def coastal_ivt(ivt):
@@ -274,39 +355,149 @@ def plot_summaries(summaries, event, out_path):
                ncols=3, frameon=False)
     fig.suptitle(f"AR event of {event['Max Date']:%Y-%m-%d}: ERA5 vs "
                  "WeatherNextCyclones_Mini_<2023", fontsize=12)
-    out_path.parent.mkdir(exist_ok=True)
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--event", default="2024-02-04",
-                        help="Day (YYYY-MM-DD) or hour (YYYYMMDDHH) of the event's "
-                             "max IVT.")
-    parser.add_argument("--leads", type=int, nargs="+", default=[1, 3, 5, 7],
-                        help="Forecast start, in days before the max IVT.")
-    args = parser.parse_args()
+def score_event(summaries):
+    """Scores each forecast of one event against ERA5, averaged over its times.
 
-    event = find_event(load_ar_events(), args.event)
-    max_time = event["Max Date"]
-    times = event_times(event)
+    `summaries` holds a `coastal_summary` per lead in days, None being ERA5. Returns
+    a DataFrame indexed by lead, with
+        overlap: mean coast-wide score.
+        lat_error: mean absolute error of the AR's mean latitude, over the times when
+            both the forecast and ERA5 have an AR at the coast.
+        ivt_error, ivt_bias: mean absolute and mean signed error of the max IVT.
+        missed: number of times ERA5 has an AR at the coast but the forecast doesn't.
+        times: number of times the forecast covers (not those before it starts).
+    """
+    observed = summaries[None]
+    scores = {}
+    for lead, forecast in summaries.items():
+        if lead is None:
+            continue
+        lat_error = forecast["mean_lat"] - observed["mean_lat"]
+        ivt_error = forecast["ivt"] - observed["ivt"]
+        covered = forecast["ivt"].notna()
+        scores[lead] = {
+            "overlap": forecast["overlap"].mean(),
+            "lat_error": lat_error.abs().mean(),
+            "ivt_error": ivt_error.abs().mean(),
+            "ivt_bias": ivt_error.mean(),
+            "missed": (covered & observed["mean_lat"].notna()
+                       & forecast["mean_lat"].isna()).sum(),
+            "times": covered.sum(),
+        }
+    return pd.DataFrame.from_dict(scores, orient="index").rename_axis("lead_days")
+
+
+def average_scores(scores):
+    """Averages `score_event` results, concatenated over events, for each lead.
+
+    Every event counts equally, however long it is. `missed` and `times` are totals.
+    """
+    by_lead = scores.groupby("lead_days")
+    averages = by_lead[["overlap", "lat_error", "ivt_error", "ivt_bias"]].mean()
+    return averages.join(by_lead[["missed", "times"]].sum().astype(int))
+
+
+def plot_scores(scores, out_path):
+    """Plots the three measures against lead time: each event, and the average."""
+    averages = average_scores(scores)
+    num_events = scores.index.get_level_values("event").nunique()
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4.6), layout="constrained")
+    for ax, column, title, ylabel, label_format in (
+            (axes[0], "ivt_error", "Max IVT error (lower is better)",
+             "Mean absolute error (kg m$^{-1}$ s$^{-1}$)", "{:.0f}"),
+            (axes[1], "lat_error", "Mean latitude error (lower is better)",
+             "Mean absolute error (\N{DEGREE SIGN} latitude)", "{:.1f}"),
+            (axes[2], "overlap", "Coast-wide score (higher is better)",
+             "Overlap with ERA5 (0 = none, 1 = exact)", "{:.2f}")):
+        by_event = scores[column].unstack("event")
+        ax.plot(by_event.index, by_event.values, color="#c9c8c2", linewidth=1,
+                marker="o", markersize=3.5, zorder=2,
+                label=["One event"] + [None] * (num_events - 1))
+        ax.plot(averages.index, averages[column], color=LEAD_STYLES[1][0],
+                linewidth=2.5, marker="o", markersize=8, markeredgecolor="white",
+                markeredgewidth=1.2, zorder=3, label=f"Average of {num_events} events")
+        for lead, value in averages[column].items():
+            ax.annotate(label_format.format(value), (lead, value), xytext=(0, 9),
+                        textcoords="offset points", ha="center", fontsize=10,
+                        fontweight="bold", color="#2b2a27", zorder=4,
+                        bbox={"facecolor": "white", "edgecolor": "none",
+                              "alpha": 0.8, "pad": 0.8})
+        ax.set_title(title, loc="left", fontsize=11)
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel("Forecast start (days before max IVT)")
+        ax.set_xticks(averages.index)
+        ax.margins(x=0.1)
+        ax.set_ylim(bottom=0)
+        ax.grid(axis="y", color="#e4e3df", linewidth=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[2].set_ylim(0, 1)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center",
+               ncols=2, frameon=False)
+    starts = pd.to_datetime(scores.index.get_level_values("event"), format="%Y%m%dT%H")
+    fig.suptitle(f"{num_events} AR events starting {starts.min():%Y-%m-%d} to "
+                 f"{starts.max():%Y-%m-%d}: WeatherNextCyclones_Mini_<2023 vs ERA5",
+                 fontsize=12)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def summarise_events(scores):
+    """Prints and saves the scores of several events, {event name: `score_event`}."""
+    scores = pd.concat(scores, names=["event"])
+    names = scores.index.get_level_values("event")
+    print(f"\n=== Average over {names.nunique()} events ===")
+    print(average_scores(scores).round(
+        {"overlap": 2, "lat_error": 1, "ivt_error": 0, "ivt_bias": 0}).to_string())
+    folder = model.DATA_DIR / "summary"
+    folder.mkdir(exist_ok=True)
+    stem = f"ar_{names.min()}_to_{names.max()}"
+    scores.to_csv(folder / f"{stem}.csv")
+    plot_scores(scores, folder / f"{stem}.png")
+    print()
+    for suffix in ("csv", "png"):
+        print(f"Saved {folder / stem}.{suffix}")
+
+
+def submit_downloads(downloader, event, leads, task):
+    """Queues the ERA5 data that `analyse_event` needs, in the order it needs it."""
+    folder = event_dir(event)
+    for lead in leads:
+        init_time, num_steps = forecast_window(event, lead)
+        if not forecast_ivt_path(init_time, num_steps, folder).exists():
+            downloader.submit(model.initial_conditions_path(init_time, folder),
+                              model.fetch_initial_conditions, init_time, task, folder)
+    for t in event_times(event):
+        downloader.submit(era5_ivt_path(t, folder),
+                          era5_ivt, t, task.pressure_levels, folder)
+
+
+def analyse_event(event, leads, forward, task, downloader):
+    """Compares one event's forecasts with ERA5, saves the outputs, returns scores."""
+    folder = event_dir(event)
+    max_time, times = event["Max Date"], event_times(event)
     print(f"AR event: {event['Start Date']} -> {event['End Date']}, "
           f"max IVT {event['Max IVT']:.0f} at {max_time} "
           f"(AR{event['AR scale']}, {event['Duration (hr)']}h)")
     print(f"Analysing {len(times)} times, {times[0]} -> {times[-1]}")
 
-    config, ckpt = model.load_model()
+    forecasts = {}
+    for lead in leads:
+        init_time, num_steps = forecast_window(event, lead)
+        downloader.wait(model.initial_conditions_path(init_time, folder))
+        forecasts[lead] = forecast_ivt(forward, task, init_time, num_steps, folder)
+    observed = []
+    for t in times:
+        downloader.wait(era5_ivt_path(t, folder))
+        observed.append(era5_ivt(t, task.pressure_levels, folder)
+                        .drop_vars("time", errors="ignore"))
 
     # IVT on (valid_time, lat, lon), keyed by lead in days; None is ERA5.
-    levels = config.task.pressure_levels
-    ivt = {None: xarray.concat(
-        [era5_ivt(t, levels).drop_vars("time", errors="ignore") for t in times],
-        dim=pd.DatetimeIndex(times, name="valid_time"))}
-    for lead in sorted(set(args.leads)):
-        init_time = max_time - pd.Timedelta(days=lead)
-        num_steps = int((times[-1] - init_time) / model.STEP)
-        forecast = forecast_ivt(config, ckpt, init_time, num_steps)
+    ivt = {None: xarray.concat(observed, dim=pd.DatetimeIndex(times, name="valid_time"))}
+    for lead, forecast in forecasts.items():
         # Times before a forecast starts (long events, short leads) become NaN.
         ivt[lead] = (forecast.swap_dims(time="valid_time").drop_vars("time")
                      .reindex(valid_time=times))
@@ -326,9 +517,9 @@ def main():
 
     stem = f"ar_{max_time:%Y%m%dT%H}"
     outputs = {
-        "csv": model.DATA_DIR / f"{stem}_coast_max.csv",
-        "series": plot_ivt.FIG_DIR / f"{stem}_coast_max.png",
-        "gif": plot_ivt.FIG_DIR / f"{stem}_ivt.gif",
+        "csv": folder / f"{stem}_coast_max.csv",
+        "series": folder / f"{stem}_coast_max.png",
+        "gif": folder / f"{stem}_ivt.gif",
     }
     table.to_csv(outputs["csv"])
     plot_summaries(summaries, event, outputs["series"])
@@ -336,6 +527,65 @@ def main():
     print()
     for path in outputs.values():
         print(f"Saved {path}")
+    return score_event(summaries)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--event",
+                        help="Day (YYYY-MM-DD) or hour (YYYYMMDDHH) of one event's "
+                             "max IVT. Default: 2024-02-04.")
+    parser.add_argument("--since", type=pd.Timestamp,
+                        help="Analyse all events that start on or after this day ...")
+    parser.add_argument("--until", type=pd.Timestamp,
+                        help="... and on or before this one (default: no limit).")
+    parser.add_argument("--leads", type=int, nargs="+", default=[1, 3, 5, 7],
+                        help="Forecast start, in days before the max IVT.")
+    args = parser.parse_args()
+    if args.event and (args.since or args.until):
+        parser.error("--event can't be combined with --since or --until.")
+    if args.until and not args.since:
+        parser.error("--until needs --since.")
+
+    catalogue = load_ar_events()
+    if args.since:
+        start_day = catalogue["Start Date"].dt.normalize()
+        selected = start_day >= args.since
+        if args.until:
+            selected &= start_day <= args.until
+        events = [event for _, event in catalogue[selected].iterrows()]
+        if not events:
+            parser.error("No events start in that period.")
+    else:
+        events = [find_event(catalogue, args.event or "2024-02-04")]
+    leads = sorted(set(args.leads))
+
+    t0 = time.time()
+    config, ckpt = model.load_model()
+    forward = model.build_forward(config, ckpt)
+    downloader = Downloader()
+    scores, failed = {}, []
+    try:
+        for event in events:
+            submit_downloads(downloader, event, leads, config.task)
+        for i, event in enumerate(events, 1):
+            print(f"\n=== Event {i} of {len(events)}: {event_dir(event).name} ===")
+            try:
+                scores[event_dir(event).name] = analyse_event(
+                    event, leads, forward, config.task, downloader)
+            except Exception:  # Keep going: the other events don't depend on it.
+                traceback.print_exc()
+                failed.append(event_dir(event).name)
+    finally:
+        downloader.close()
+    if len(scores) > 1:
+        summarise_events(scores)
+
+    print(f"\nFinished in {(time.time() - t0) / 60:.1f} min. Downloads took "
+          f"{downloader.download_seconds / 60:.1f} min, of which "
+          f"{downloader.wait_seconds / 60:.1f} min held up the model.")
+    if failed:
+        sys.exit(f"Failed, re-run to retry: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
