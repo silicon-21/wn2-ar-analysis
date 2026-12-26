@@ -11,6 +11,7 @@ For now, we determine the AR location by taking the weighted average of cells wi
  - Similar issue for the "coast overlap" score, which can be very low if there are cells right on the threshold
 
 Next steps:
+ - Start forecast period from before *start* instead of max (otherwise long AR events start before the forecast)
  - Try one of the AR detection algorithms below, and see if we get different results by using the centroid along the coast. Would also be more flexible for ARs outside just the US West Coast
  - Measure AR size in addition to other metrics (location, strength) because size matters
  - Add some more "padding" to the forecast and try to adjust the scores for timing error
@@ -19,7 +20,13 @@ Next steps:
  - Add a physics check (try 850mb winds vs heights)
  - Try and fine tune the model to be better (although it already seems pretty good)
 
-### Related work
+### Plan for AR detection
+ - Problem: what are we trying to measure? Main metric is AR latitude difference, but we also eventually want to factor in timing and centroid location error
+ - Need to match ARs detected in ERA5 to ARs detected in forecast. Simple method: look at detected AR that intersects US West Coast and is closest to 37.5°N. If no AR where there should be one, assume it's a miss for now
+ - Should see improvements if AR objects don't account for extraneous "filaments"
+ - Algorithms we can try: GW2015, MODE
+
+## Related work
 
 [Can data-driven weather models accurately forecast atmospheric rivers?](https://publications.pik-potsdam.de/rest/items/item_33517_1/component/file_33518/content)
  - Uses PIKART and TempestExtremes AR detection algorithms
@@ -27,7 +34,7 @@ Next steps:
  - Difference from our work: looks more at the characteristics of the AR than where it impacts in a specific region
 
 [Global Assessment of Atmospheric River Prediction Skill](https://cw3e.ucsd.edu/wp-content/uploads/2018/01/DeFlorioetal2018-JHM.pdf)
- - Uses / introduces ATRISK AR detection algorithm
+ - Uses / introduces ATRISK AR evaluation algorithm. GW2015 used for initial AR detection
  - Checks whether AR centroid is within a certain distance of the true value to see if it's a hit or miss
  - Computes percentages of hits over various forecast lead times
  - Difference from our work: binary outcome (hit or miss) analyzed globally; also looks at the impact of teleconnections (ENSO, AO, PNA)

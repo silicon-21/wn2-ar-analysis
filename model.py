@@ -24,6 +24,7 @@ Usage:
 
 import argparse
 import dataclasses
+import os
 import pathlib
 import time
 import urllib.parse
@@ -194,7 +195,8 @@ def fetch_era5(times, variables, levels):
 def save_netcdf(ds, path):
     """Saves `ds` so that `path` only ever exists complete, even if interrupted."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
+    # Unique per process, so that two processes filling the same cache can't clash.
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
     ds.to_netcdf(partial)
     partial.replace(path)
 

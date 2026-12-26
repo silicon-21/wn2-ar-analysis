@@ -184,8 +184,12 @@ def draw_panels(panels, suptitle, marks=None, ncols=3):
     return fig
 
 
-def save_gif(figures, out_path, seconds_per_frame=1.0, dpi=100):
-    """Saves an iterable of same-sized figures as a looping GIF, closing each."""
+def save_gif(figures, out_path, seconds_per_frame=1.0, dpi=100,
+             reserved_colors=()):
+    """Saves an iterable of same-sized figures as a looping GIF, closing each.
+
+    `reserved_colors` are kept exact, on top of the IVT and marker colours.
+    """
     images = []
     for fig in figures:
         buffer = io.BytesIO()
@@ -200,7 +204,7 @@ def save_gif(figures, out_path, seconds_per_frame=1.0, dpi=100):
     stacked = Image.new("RGB", (width, height * len(images)))
     for i, image in enumerate(images):
         stacked.paste(image, (0, i * height))
-    reserved = [channel for color in ["white", MARKER_COLOR, *IVT_COLORS]
+    reserved = [channel for color in ["white", MARKER_COLOR, *IVT_COLORS, *reserved_colors]
                             for channel in ImageColor.getrgb(color)]
     num_free = 256 - len(reserved) // 3
     free = stacked.quantize(num_free, dither=Image.Dither.NONE).getpalette()
