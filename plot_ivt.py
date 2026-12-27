@@ -43,6 +43,15 @@ IVT_LEVELS = [250, 300, 400, 500, 600, 700, 800, 1000, 1200]
 IVT_COLORS = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5",
                             "#256abf", "#1c5cab", "#104281", "#0d366b"]
 MARKER_COLOR = "#e5484d"  # Position of the AR at the coast.
+LOW_IVT_COLOR = "#e8f1fd"  # Shading below 250, when a lower threshold is shown.
+OUTLINE_COLOR = "#1a1a19"  # Outline of an AR object.
+
+
+def ivt_levels(ivt_min=IVT_LEVELS[0]):
+    """(levels, colours) of the IVT shading, starting from `ivt_min`."""
+    if ivt_min >= IVT_LEVELS[0]:
+        return IVT_LEVELS, IVT_COLORS
+    return [ivt_min] + IVT_LEVELS, [LOW_IVT_COLOR] + IVT_COLORS
 
 
 def compute_ivt(ds, surface_geopotential=None):
@@ -78,6 +87,20 @@ def compute_ivt(ds, surface_geopotential=None):
     })
 
 
+def compute_iwv(ds, surface_geopotential=None):
+    """Returns IWV (kg m-2, i.e. mm), (1/g) * integral of q dp, like `compute_ivt`.
+
+    `ds` has specific_humidity (and geopotential if `surface_geopotential` is
+    given, to exclude underground levels) on a `level` dim in hPa.
+    """
+    ds = ds.sortby("level", ascending=False)  # surface -> top
+    q = ds["specific_humidity"]
+    if surface_geopotential is not None:
+        q = q.where(ds["geopotential"] >= surface_geopotential, 0.0)
+    minus_p = -ds["level"].values.astype(np.float64) * 100.0  # hPa -> Pa
+    return (q.assign_coords(level=minus_p).integrate("level") / G).rename("iwv")
+
+
 def to_plot_domain(da):
     """Converts lon to [-180, 180) and crops to the plot domain (with margin)."""
     da = da.assign_coords(lon=((da.lon + 180) % 360) - 180).sortby("lon")
@@ -105,7 +128,8 @@ def load_ivt(init_time, steps):
     return to_plot_domain(ivt)
 
 
-def draw_panels(panels, suptitle, marks=None, ncols=3):
+def draw_panels(panels, suptitle, marks=None, ncols=3, ivt_min=IVT_LEVELS[0],
+                outlines=None, threshold_label=None):
     """Draws IVT maps, one panel per (title, frame), and returns the figure.
 
     Args:
@@ -117,6 +141,10 @@ def draw_panels(panels, suptitle, marks=None, ncols=3):
             the (lat, lon) to mark (None for no marker) and a line for the corner
             label.
         ncols: Panels per row.
+        ivt_min: IVT below which there's no shading and no arrows.
+        outlines: Optional list with one entry per panel: None, or a boolean
+            DataArray on (lat, lon), lon in [-180, 180), of an object to outline.
+        threshold_label: Describes `ivt_min` in the colour bar label.
     """
     n = len(panels)
     ncols = min(n, ncols)
@@ -126,17 +154,19 @@ def draw_panels(panels, suptitle, marks=None, ncols=3):
             nrows, ncols, figsize=(5.2 * ncols, 3.6 * nrows + 0.9),
             subplot_kw={"projection": proj}, squeeze=False, layout="constrained")
 
-    cmap = mcolors.ListedColormap(IVT_COLORS)
+    levels, colors = ivt_levels(ivt_min)
+    cmap = mcolors.ListedColormap(colors)
     cmap.set_over("#0a2a54")
-    norm = mcolors.BoundaryNorm(IVT_LEVELS, cmap.N)
+    norm = mcolors.BoundaryNorm(levels, cmap.N)
 
     for ax in axes.flat[n:]:
         ax.set_visible(False)
     marks = marks or [None] * n
-    for ax, (title, frame), mark in zip(axes.flat, panels, marks):
+    outlines = outlines or [None] * n
+    for ax, (title, frame), mark, outline in zip(axes.flat, panels, marks, outlines):
         ax.set_extent([LON_MIN, LON_MAX, LAT_MIN, LAT_MAX], crs=proj)
         mesh = ax.pcolormesh(
-                frame.lon, frame.lat, frame.ivt.where(frame.ivt >= IVT_LEVELS[0]),
+                frame.lon, frame.lat, frame.ivt.where(frame.ivt >= levels[0]),
                 cmap=cmap, norm=norm, transform=proj, shading="nearest")
         ax.add_feature(cfeature.LAND, facecolor="#f0efec", zorder=0)
         ax.add_feature(cfeature.COASTLINE, linewidth=0.6, edgecolor="#5f5e5a")
@@ -145,11 +175,16 @@ def draw_panels(panels, suptitle, marks=None, ncols=3):
 
         # Transport direction where IVT reaches the AR threshold.
         sub = frame.isel(lat=slice(None, None, 2), lon=slice(None, None, 2))
-        strong = sub.ivt >= IVT_LEVELS[0]
+        strong = sub.ivt >= levels[0]
         ax.quiver(sub.lon, sub.lat,
                             sub.ivt_u.where(strong), sub.ivt_v.where(strong),
                             transform=proj, color="#2b2a27", scale=12000, width=0.0028,
                             headwidth=3.5)
+
+        if outline is not None and outline.any():
+            ax.contour(outline.lon, outline.lat, outline.astype(float),
+                       levels=[0.5], colors=OUTLINE_COLOR, linewidths=1.6,
+                       transform=proj, zorder=4)
 
         gl = ax.gridlines(draw_labels=True, linewidth=0.3, color="#d6d5d0",
                                             x_inline=False, y_inline=False)
@@ -177,8 +212,9 @@ def draw_panels(panels, suptitle, marks=None, ncols=3):
 
     cbar = fig.colorbar(mesh, ax=axes, orientation="horizontal", extend="max",
                                             shrink=0.6, aspect=40, pad=0.02)
-    cbar.set_label("IVT (kg m$^{-1}$ s$^{-1}$); unshaded below the 250 AR "
-                                 "threshold", fontsize=9)
+    cbar.set_label("IVT (kg m$^{-1}$ s$^{-1}$); unshaded below "
+                   + (threshold_label or f"the {levels[0]:g} AR threshold"),
+                   fontsize=9)
     cbar.ax.tick_params(labelsize=8)
     fig.suptitle(suptitle, fontsize=12)
     return fig
@@ -204,7 +240,8 @@ def save_gif(figures, out_path, seconds_per_frame=1.0, dpi=100,
     stacked = Image.new("RGB", (width, height * len(images)))
     for i, image in enumerate(images):
         stacked.paste(image, (0, i * height))
-    reserved = [channel for color in ["white", MARKER_COLOR, *IVT_COLORS, *reserved_colors]
+    reserved = [channel for color in ["white", MARKER_COLOR, *IVT_COLORS,
+                                      *reserved_colors]
                             for channel in ImageColor.getrgb(color)]
     num_free = 256 - len(reserved) // 3
     free = stacked.quantize(num_free, dither=Image.Dither.NONE).getpalette()

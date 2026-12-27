@@ -25,6 +25,7 @@ Next steps:
  - Need to match ARs detected in ERA5 to ARs detected in forecast. Simple method: look at detected AR that intersects US West Coast and is closest to 37.5°N. If no AR where there should be one, assume it's a miss for now
  - Should see improvements if AR objects don't account for extraneous "filaments"
  - Algorithms we can try: GW2015, MODE
+ - GW2015 drawbacks: AR definition can be too strict. Contiguous region of high IVT might also be too simplistic (like for 01/04/23 "spiral AR"), which also gives us weird AR shapes / more misses
 
 ## Related work
 

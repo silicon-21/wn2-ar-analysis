@@ -3,7 +3,7 @@
 For each AR event, from the CW3E AR catalogue at 37.5N, 122.5W
 (./data/CW3E_ARoutput_375_1225.csv):
     1. Initialise WeatherNextCyclones_Mini_<2023 from ERA5 1, 3, 5 and 7 days
-       before the event's time of max IVT.
+       before the event's start.
     2. Run each forecast to the end of the event.
     3. Compute IVT every 6h over the event, for the forecasts and for ERA5
        (the same way, on the same 13 levels and 1 deg grid, so they compare like
@@ -12,11 +12,12 @@ For each AR event, from the CW3E AR catalogue at 37.5N, 122.5W
        the max IVT (strength), the IVT-weighted mean latitude of the AR (position)
        and how much of its stretch of coast the forecast gets right (overlap).
 
-Forecasts are initialised exactly N days before the max, so one step is valid
-exactly at the max. The other steps are 6h apart from there, and the event
-(hourly in the catalogue) is covered from the last step at or before its start to
-the first at or after its end. Initialisation times are therefore not always
-00/06/12/18Z, the synoptic hours the model was trained from.
+The event (hourly in the catalogue) is covered every 6h, in steps aligned with
+its max IVT, from the last step at or before its start to the first at or after
+its end. Forecasts are initialised exactly N days before the first of those
+steps (so up to 6h more than N days before the start), so their steps are valid
+at the same times and one is valid exactly at the max. Initialisation times are
+therefore not always 00/06/12/18Z, the synoptic hours the model was trained from.
 
 Each event has its own folder, ./data/<start>/, named after the event's start
 (e.g. 20230104T10). For an event with max IVT at <max>, the outputs are:
@@ -32,6 +33,7 @@ that start from <first> to <last>:
 The data behind each event is cached in its folder too, so re-running only redoes what's missing:
     era5_1deg_<init>.nc             ERA5 initial conditions of a forecast
     ivt_fc_<init>_<steps>steps.nc   forecast IVT, all lead times, global
+    iwv_fc_<init>_<steps>steps.nc   forecast IWV, the same (for landfall.py)
     ivt_era5_<time>.nc              ERA5 IVT at one time, global
 
 ERA5 is downloaded in the background, in the order it's needed, while the model
@@ -40,6 +42,7 @@ runs.
 Usage:
     python analysis.py                          # event peaking on 2024-02-04
     python analysis.py --event 2024020416 --leads 1 3
+    python analysis.py --event 2024-02-04 2023-01-13      # several events
     python analysis.py --since 2023-01-01 --until 2023-03-31    # by event start
 """
 
@@ -162,6 +165,11 @@ def forecast_ivt_path(init_time, num_steps, cache_dir):
     return cache_dir / f"ivt_fc_{init_time:%Y%m%dT%H}_{num_steps}steps.nc"
 
 
+def forecast_iwv_path(init_time, num_steps, cache_dir):
+    """Returns where `forecast_ivt` caches the forecast's IWV."""
+    return cache_dir / f"iwv_fc_{init_time:%Y%m%dT%H}_{num_steps}steps.nc"
+
+
 def era5_ivt_path(valid_time, cache_dir):
     """Returns where `era5_ivt` caches its result."""
     return cache_dir / f"ivt_era5_{valid_time:%Y%m%dT%H}.nc"
@@ -171,7 +179,8 @@ def forecast_ivt(forward, task, init_time, num_steps, cache_dir):
     """Runs the model from `init_time` and returns IVT for every lead time.
 
     The result has dims (time, lat, lon), `time` being lead time, plus a
-    `valid_time` coordinate. It is cached in `cache_dir`.
+    `valid_time` coordinate. It is cached in `cache_dir`, and so is the
+    forecast's IWV (`forecast_iwv_path`).
     """
     cache = forecast_ivt_path(init_time, num_steps, cache_dir)
     if cache.exists():
@@ -183,10 +192,14 @@ def forecast_ivt(forward, task, init_time, num_steps, cache_dir):
     predictions = model.run_forecast(forward, task, dataset, num_steps)
     print(f"Forecast took {time.time() - t0:.0f}s")
 
-    ivt = _ivt_from_state(predictions.isel(sample=0, batch=0),
-                                                dataset["geopotential_at_surface"])
-    ivt = ivt.assign_coords(
-            valid_time=("time", (init_time + pd.to_timedelta(ivt.time.values)).values))
+    state = predictions.isel(sample=0, batch=0)
+    surface = dataset["geopotential_at_surface"]
+    valid_time = ("time", (init_time + pd.to_timedelta(state.time.values)).values)
+    iwv = plot_ivt.compute_iwv(state, surface).assign_coords(valid_time=valid_time)
+    iwv.attrs["init_time"] = str(init_time)
+    model.save_netcdf(iwv.to_dataset(),
+                      forecast_iwv_path(init_time, num_steps, cache_dir))
+    ivt = _ivt_from_state(state, surface).assign_coords(valid_time=valid_time)
     ivt.attrs["init_time"] = str(init_time)
     model.save_netcdf(ivt, cache)
     return ivt
@@ -214,9 +227,20 @@ def event_times(event):
 
 
 def forecast_window(event, lead):
-    """Returns (init_time, num_steps) of the forecast from `lead` days before max."""
-    init_time = event["Max Date"] - pd.Timedelta(days=lead)
-    return init_time, int((event_times(event)[-1] - init_time) / model.STEP)
+    """Returns (init_time, num_steps) of the forecast from `lead` days before the
+    event's start (its first time, from `event_times`), to its end."""
+    times = event_times(event)
+    init_time = times[0] - pd.Timedelta(days=lead)
+    return init_time, int((times[-1] - init_time) / model.STEP)
+
+
+def forecast_title(event, lead, valid_time):
+    """Panel title of the forecast from `lead` days before the event's start."""
+    init = forecast_window(event, lead)[0]
+    hours = (valid_time - init) // pd.Timedelta(hours=1)
+    return (f"Forecast from {lead} day{'s' * (lead > 1)} before start\n"
+            f"init {init:%Y-%m-%d %H}Z "
+            + (f"(+{hours}h)" if hours > 0 else "(not started)"))
 
 
 def coastal_ivt(ivt):
@@ -279,12 +303,13 @@ def source_name(lead):
     return "ERA5" if lead is None else f"{lead}-day forecast"
 
 
-def draw_event_frames(ivt, summaries, max_time):
+def draw_event_frames(ivt, summaries, event):
     """Yields one figure of IVT maps (ERA5 and each forecast) per valid time.
 
     `ivt` and `summaries` are keyed by lead in days, None being ERA5. The marker is
     the IVT-weighted mean latitude, placed on the coast.
     """
+    max_time = event["Max Date"]
     for valid_time in ivt[None]["valid_time"].values:
         valid = pd.Timestamp(valid_time)
         panels, marks = [], []
@@ -292,11 +317,7 @@ def draw_event_frames(ivt, summaries, max_time):
             if lead is None:
                 title = f"ERA5 (observed)\nvalid {valid:%Y-%m-%d %H}Z"
             else:
-                init = max_time - pd.Timedelta(days=lead)
-                hours = (valid - init) // pd.Timedelta(hours=1)
-                title = (f"Forecast from {lead} day{'s' * (lead > 1)} before max\n"
-                         f"init {init:%Y-%m-%d %H}Z "
-                         + (f"(+{hours}h)" if hours > 0 else "(not started)"))
+                title = forecast_title(event, lead, valid)
             panels.append((title, plot_ivt.to_plot_domain(ds.sel(valid_time=valid_time))))
             row = summaries[lead].loc[valid]
             if np.isnan(row["ivt"]):
@@ -428,7 +449,7 @@ def plot_scores(scores, out_path):
                               "alpha": 0.8, "pad": 0.8})
         ax.set_title(title, loc="left", fontsize=11)
         ax.set_ylabel(ylabel)
-        ax.set_xlabel("Forecast start (days before max IVT)")
+        ax.set_xlabel("Forecast start (days before the event's start)")
         ax.set_xticks(averages.index)
         ax.margins(x=0.1)
         ax.set_ylim(bottom=0)
@@ -523,7 +544,7 @@ def analyse_event(event, leads, forward, task, downloader):
     }
     table.to_csv(outputs["csv"])
     plot_summaries(summaries, event, outputs["series"])
-    plot_ivt.save_gif(draw_event_frames(ivt, summaries, max_time), outputs["gif"])
+    plot_ivt.save_gif(draw_event_frames(ivt, summaries, event), outputs["gif"])
     print()
     for path in outputs.values():
         print(f"Saved {path}")
@@ -532,15 +553,15 @@ def analyse_event(event, leads, forward, task, downloader):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--event",
-                        help="Day (YYYY-MM-DD) or hour (YYYYMMDDHH) of one event's "
+    parser.add_argument("--event", nargs="+",
+                        help="Day (YYYY-MM-DD) or hour (YYYYMMDDHH) of each event's "
                              "max IVT. Default: 2024-02-04.")
     parser.add_argument("--since", type=pd.Timestamp,
                         help="Analyse all events that start on or after this day ...")
     parser.add_argument("--until", type=pd.Timestamp,
                         help="... and on or before this one (default: no limit).")
     parser.add_argument("--leads", type=int, nargs="+", default=[1, 3, 5, 7],
-                        help="Forecast start, in days before the max IVT.")
+                        help="Forecast start, in days before the event's start.")
     args = parser.parse_args()
     if args.event and (args.since or args.until):
         parser.error("--event can't be combined with --since or --until.")
@@ -557,7 +578,7 @@ def main():
         if not events:
             parser.error("No events start in that period.")
     else:
-        events = [find_event(catalogue, args.event or "2024-02-04")]
+        events = [find_event(catalogue, when) for when in args.event or ["2024-02-04"]]
     leads = sorted(set(args.leads))
 
     t0 = time.time()
