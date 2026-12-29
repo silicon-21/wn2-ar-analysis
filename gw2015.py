@@ -426,7 +426,8 @@ class DetectedObject:
     length: float               # km
     width: float                # km, area / length
     failed: tuple = ()          # criteria not met; empty for an AR
-    landfall: tuple = None      # as in the paper (section 3.4), for ARs
+    landfall: tuple = None      # (lat, lon) for ARs; see _landfall
+    landfall_peak: tuple = None  # (lat, lon): coastal cell of most onshore IVT
     axis_landfall: tuple = None  # where the axis first crosses the coast, for ARs
 
     @property
@@ -555,33 +556,58 @@ def _onshore_ivt(u, v, land, lat, lon, i, j):
 
 
 def _landfall(obj, u, v, land, lat, lon, ocean_length=LANDFALL_OCEAN_LENGTH,
-              require_land=True):
-    """Landfall as in section 3.4: the AR's coastal cell with most onshore IVT.
+              require_land=True, box=None, weighted=False):
+    """Landfall of an AR: (position, peak), or None.
 
-    Coastal cells are the AR's ocean cells next to land. Onshore IVT is IVT
-    towards an adjoining land cell (its component in that direction; the paper
-    says "IVT strength", which this takes as the component). The mean IVT must
-    be onshore there too, and at least `ocean_length` (km) of the axis must
-    be over the ocean. With `require_land` (the paper's rule) the AR must also
-    include land; without, reaching the coast is enough.
+    As in section 3.4 by default: position and peak are both the AR's coastal
+    cell with most onshore IVT. Coastal cells are the AR's ocean cells next to
+    land. Onshore IVT is IVT towards an adjoining land cell (its component in
+    that direction; the paper says "IVT strength", which this takes as the
+    component). The mean IVT must be onshore there too, and at least
+    `ocean_length` (km) of the axis must be over the ocean. With `require_land`
+    (the paper's rule) the AR must also include land; without, reaching the
+    coast is enough.
+
+    `box` (lat_min, lat_max, lon_min, lon_max; deg E) keeps only the coastal
+    cells in it. With `weighted`, the onshore test is on those cells' mean
+    onshore IVT instead of the whole AR's mean IVT (which, for an AR curving in
+    from the tropics, can point offshore while its IVT at the coast is onshore),
+    and the position is the mean (lat, lon) of the cells with onshore IVT,
+    weighted by it. The peak stays the cell with most onshore IVT, so if the AR
+    splits at the coast the position can fall between its pieces, while the
+    peak is in one of them.
     """
     mask = obj.mask
     if require_land and not (mask & land).any():
         return None
     coastal = mask & ~land & ndimage.binary_dilation(land, structure=np.ones((3, 3)))
-    best, best_onshore = None, 0.0
-    for i, j in zip(*np.nonzero(coastal)):
-        onshore = _onshore_ivt(u[i, j], v[i, j], land, lat, lon, i, j)
-        if onshore > best_onshore:
-            best, best_onshore = (i, j), onshore
-    if best is None:
+    if box is not None:
+        lat_min, lat_max, lon_min, lon_max = box
+        coastal &= ((lat >= lat_min) & (lat <= lat_max))[:, None]
+        coastal &= ((lon >= lon_min) & (lon <= lon_max))[None, :]
+    cells = np.argwhere(coastal)
+    if not len(cells):
         return None
-    if _onshore_ivt(*obj.mean_ivt, land, lat, lon, *best) <= 0:
+    onshore = np.array([_onshore_ivt(u[i, j], v[i, j], land, lat, lon, i, j)
+                        for i, j in cells])
+    k = int(np.argmax(onshore))
+    if onshore[k] <= 0:
+        return None
+    peak = (float(lat[cells[k, 0]]), float(lon[cells[k, 1]]))
+    if weighted:
+        if onshore.mean() <= 0:
+            return None
+    elif _onshore_ivt(*obj.mean_ivt, land, lat, lon, *cells[k]) <= 0:
         return None
     if (ocean_length > 0
             and _axis_length(obj.axis, lat, lon, keep=~land) < ocean_length):
         return None
-    return (float(lat[best[0]]), float(lon[best[1]]))
+    if not weighted:
+        return peak, peak
+    weights = np.clip(onshore, 0, None)
+    position = (float(np.average(lat[cells[:, 0]], weights=weights)),
+                float(np.average(lon[cells[:, 1]], weights=weights)))
+    return position, peak
 
 
 def _axis_landfall(axis, land, lat, lon):
@@ -595,7 +621,9 @@ def _axis_landfall(axis, land, lat, lon):
 def detect(ivt, threshold, land, length_min=LENGTH_MIN, iwv=None,
            iwv_threshold=None, poleward=True, ratio_min=RATIO_MIN,
            landfall_ocean_length=LANDFALL_OCEAN_LENGTH,
-           landfall_requires_land=True):
+           landfall_requires_land=True, coherence=True,
+           orientation_angle=ORIENTATION_ANGLE, landfall_box=None,
+           landfall_weighted=False):
     """Finds the objects of IVT above `threshold` and tests which are ARs.
 
     Args:
@@ -614,6 +642,10 @@ def detect(ivt, threshold, land, length_min=LENGTH_MIN, iwv=None,
         landfall_ocean_length: km of axis over the ocean a landfall needs.
         landfall_requires_land: Whether a landfall needs the AR to include land
             (as in the paper) or only to reach the coast.
+        coherence: Whether to apply the coherence criterion. Its coherent
+            fraction is computed either way.
+        orientation_angle: Max angle (deg) between mean IVT and orientation.
+        landfall_box, landfall_weighted: see _landfall's box and weighted.
 
     Returns:
         A list of DetectedObject, ARs and rejected objects alike.
@@ -651,11 +683,11 @@ def detect(ivt, threshold, land, length_min=LENGTH_MIN, iwv=None,
 
         rows, cols = np.nonzero(mask)
         failed = tuple(name for name, ok in (
-            ("coherence", coherent >= 1 - COHERENCE_FRACTION),
+            ("coherence", not coherence or coherent >= 1 - COHERENCE_FRACTION),
             ("poleward", not poleward or mean_v > POLEWARD_MIN),
             ("equator", lat[rows].min() > 0),
             ("orientation",
-             _angle_between(orientation, mean_direction) <= ORIENTATION_ANGLE),
+             _angle_between(orientation, mean_direction) <= orientation_angle),
             ("length", length > length_min),
             (f"length/width {length/width:.2f}", length > ratio_min * width),
         ) if not ok)
@@ -671,8 +703,10 @@ def detect(ivt, threshold, land, length_min=LENGTH_MIN, iwv=None,
             axis=[(int(i), int(j)) for i, j in axis],
             length=length, width=width, failed=failed)
         if obj.is_ar:
-            obj.landfall = _landfall(obj, u, v, land, lat, lon,
-                                     landfall_ocean_length, landfall_requires_land)
+            found = _landfall(obj, u, v, land, lat, lon, landfall_ocean_length,
+                              landfall_requires_land, landfall_box,
+                              landfall_weighted)
+            obj.landfall, obj.landfall_peak = found or (None, None)
             obj.axis_landfall = _axis_landfall(obj.axis, land, lat, lon)
         obj.axis = [(float(lat[i]), float(lon[j])) for i, j in obj.axis]
         objects.append(obj)
@@ -770,9 +804,14 @@ def _draw_objects(ax, objects, lat, lon, label=None, detail=True,
                     markersize=8, markerfacecolor="none", markeredgecolor=AXIS_COLOR,
                     markeredgewidth=1.8, transform=data, zorder=6)
         if obj.landfall is not None:
+            if obj.landfall_peak != obj.landfall:
+                ax.plot(obj.landfall_peak[1], obj.landfall_peak[0], marker="D",
+                        markersize=6, markerfacecolor="white",
+                        markeredgecolor=plot_ivt.MARKER_COLOR, markeredgewidth=1.6,
+                        transform=data, zorder=7)
             ax.plot(obj.landfall[1], obj.landfall[0], marker="o", markersize=8,
                     markerfacecolor=plot_ivt.MARKER_COLOR, markeredgecolor="white",
-                    markeredgewidth=1.3, transform=data, zorder=7)
+                    markeredgewidth=1.3, transform=data, zorder=8)
             text += f", landfall {obj.landfall[0]:.0f}\N{DEGREE SIGN}N"
         lon_min, lon_max, lat_min, lat_max = PLOT_EXTENT
         if (lon_min <= obj.centroid[1] <= lon_max
@@ -1175,20 +1214,40 @@ def variant_thresholds(variant, thresholds, percentiles, month):
 
 # The rule chosen from the comparison: hybrid thresholds, length / width > 1.
 HYBRID_RATIO_MIN = 1.0
+# No coherence criterion, and mean IVT within 75 deg of the orientation (not 45):
+# the paper's coherence compares each cell with the whole object's mean IVT, so it
+# rejects ARs that curve smoothly, like plumes drawing tropical moisture from far
+# to the south and east into California (e.g. 2025-12-23), whose orientation then
+# also strays from their mean IVT. Testing coherence in ~400 km boxes instead
+# rejected no objects at all: at 1 deg, IVT direction only turns over long
+# distances. (The arc is pointed along the mean IVT, so 90 deg would mean no
+# orientation criterion.)
+HYBRID_ORIENTATION_ANGLE = 75.0
+# Landfall only on the coast in the maps' box (lat, lat, lon, lon; deg E), at
+# the onshore-IVT-weighted position of the AR's coastal cells there; see
+# _landfall. A big AR can reach other coasts (Mexico's, even the Caribbean's).
+HYBRID_LANDFALL_BOX = (plot_ivt.LAT_MIN, plot_ivt.LAT_MAX,
+                       plot_ivt.LON_MIN % 360, plot_ivt.LON_MAX % 360)
 
 
-def detect_hybrid(ivt, iwv, thresholds, land, month):
+def detect_hybrid(ivt, iwv, thresholds, land, month, **options):
     """The chosen detection: IVT >= max(p85, FIXED_IVT), IWV >= FIXED_IWV, length
     > IWV_LENGTH_MIN, length / width > HYBRID_RATIO_MIN, no poleward criterion
-    (zonal and southward ARs reach California too), and landfall not needing any of the axis over the ocean, nor the AR
-    to include land: with IVT and IWV this high needed over land, ARs often stop
-    at the coastline, so reaching the coast is enough."""
+    (zonal and southward ARs reach California too), no coherence criterion and
+    orientation within HYBRID_ORIENTATION_ANGLE (see there), landfall in
+    HYBRID_LANDFALL_BOX at the IVT-weighted position of the coastal cells, and
+    landfall not needing any of the axis over the ocean, nor the AR to include land: with IVT and IWV this high needed over land, ARs often stop
+    at the coastline, so reaching the coast is enough. `options` override
+    detect()'s arguments, for testing."""
     ivt_threshold, iwv_threshold = variant_thresholds("hybrid", thresholds, None,
                                                       month)
     return detect(ivt, ivt_threshold, land, IWV_LENGTH_MIN, iwv=iwv,
                   iwv_threshold=iwv_threshold, poleward=False,
-                  ratio_min=HYBRID_RATIO_MIN, landfall_ocean_length=0,
-                  landfall_requires_land=False)
+                  **{"ratio_min": HYBRID_RATIO_MIN, "landfall_ocean_length": 0,
+                     "landfall_requires_land": False, "coherence": False,
+                     "orientation_angle": HYBRID_ORIENTATION_ANGLE,
+                     "landfall_box": HYBRID_LANDFALL_BOX, "landfall_weighted": True,
+                     **options})
 
 
 def detect_variants(event, thresholds, land, percentiles, leads=(1, 3, 5, 7)):

@@ -5,14 +5,18 @@ This is a pipeline for analyzing the performance of WeatherNext2-Mini (specifica
  2. Run WN2-Mini 1, 3, 5, and 7 days out from the event's peak IVT
  3. Compare / evaluate its performance; want to compare both strength of the AR and its progression over time.
 
-For now, we determine the AR location by taking the weighted average of cells with >=250 IVT along the coast. However, this detection method has a few problems.
- - Tends to jump around when there are multiple IVT regions along the coast (e.g. a cold front and the associated low pressure center)
- - Since it's calculated only for "strong enough" cells (which we need to do otherwise the location gets skewed by no-AR cells), it can change drastically for weak ARs that are barely above the threshold
- - Similar issue for the "coast overlap" score, which can be very low if there are cells right on the threshold
+We detect landfall based on the AR detection algorithm below. A few changes were made from GW2015's landfall detection.
+ - Only the mean IVT of coastal cells needs to be onshore (rather than over the whole object). This accounts for southerly or southeasterly ARs, whose mean IVT wouldn't be onshore but may curve back around to hit land.
+ - Instead of picking the single cell with the highest onshore IVT, we use an IVT weighted average over all coastal cells. This reduces the jumps that could happen with the previous method, but now the AR won't necessarily be very strong at the landfall location (and there might not even be an AR there). The AR's landfalling strength is still determined based on that strongest cell.
+ - The requirement for at least 1000km of the AR to be over ocean for landfall was also dropped, as I have no idea why that was even there in the first place.
+
+We examine the landfalling AR closest to 37.5°N, 122.5°W as the "primary AR". To determine whether the primary AR in the forecast is the same as in the reference ERA5 renalysis, we check whether the forecast and reference objects have any grid cells on their boundary within 200km. Apparently, in most cases so far the objects actually just overlap in this case, but we'll keep this buffer for flexibility.
+
+Overall, this object-based method provides some significant advantages over our previous method.
+ - We're no longer averaging over only US West Coast cells, so this same method could in theory be used to analyze landfalls elsewhere in the globe.
+ - If there are multiple AR objects on the West Coast, or if there's a larger area of high IVT (e.g. the IVT "spiral" around a strong low pressure system), we can isolate the object we care about
 
 Next steps:
- - Start forecast period from before *start* instead of max (otherwise long AR events start before the forecast)
- - Try one of the AR detection algorithms below, and see if we get different results by using the centroid along the coast. Would also be more flexible for ARs outside just the US West Coast
  - Measure AR size in addition to other metrics (location, strength) because size matters
  - Add some more "padding" to the forecast and try to adjust the scores for timing error
  - More analysis on whether error changes based on latitude
@@ -20,12 +24,15 @@ Next steps:
  - Add a physics check (try 850mb winds vs heights)
  - Try and fine tune the model to be better (although it already seems pretty good)
 
-### Plan for AR detection
- - Problem: what are we trying to measure? Main metric is AR latitude difference, but we also eventually want to factor in timing and centroid location error
- - Need to match ARs detected in ERA5 to ARs detected in forecast. Simple method: look at detected AR that intersects US West Coast and is closest to 37.5°N. If no AR where there should be one, assume it's a miss for now
- - Should see improvements if AR objects don't account for extraneous "filaments"
- - Algorithms we can try: GW2015, MODE
- - GW2015 drawbacks: AR definition can be too strict. Contiguous region of high IVT might also be too simplistic (like for 01/04/23 "spiral AR"), which also gives us weird AR shapes / more misses
+### Full AR detection algorithm
+Based on GW2015, but overall more lenient and geared towards detecting West Coast moisture plumes
+ 1. Start by detecting regions of high IVT; use a maximum of 200 IVT and 85th percentile (as in the paper)
+ 2. To "clean up" the objects, only select the grid cells with at least 20mm IWV or 85th percentile IWV (whichever is greater). This helps get rid of things like spirals of IVT around the core of low pressure systems, which are drier and windier, and trims objects down to their moist core. This does get rid of grid cells in more inland areas (e.g. the Great Basin), but this is fine since we're only looking at coastal landfalls.
+ 3. To the resulting objects, apply only the orientation consistency check in the paper, but relaxed; mean IVT direction can now vary by up to 75° from the orientation of the object. The coherence and poleward requirement are dropped.
+    - Coherence only rejected 2% of objects in the paper, and sometimes ARs do drastically change in flow direction over long distances. IMO this isn't a reason to outright reject an object (see 12-23-2025 as an example)
+    - Sometimes ARs hitting the West Coast tend to be very zonally oriented (see 10-26-2025 as an example). These would fail the poleward requirement despite having other characteristics of an AR (it just wouldn't be a typical "Pineapple Express" with a subtropical moisture tap)
+    - For strangely shaped ARs (like the southeasterly oriented object on 12-23-2025), the flow can sometimes vary by quite a bit from the calculated orientation. Overall, there just aren't that many non-AR high-IVT objects impacting the West Coast that make a strict 45° limit necessary
+ 4. The axis and AR length are calculated the same as in GW2015. The length limit is relaxed to 1000km to help detect smaller systems along the West Coast. The minimum required length / width ratio is also relaxed to 1. Sometimes ARs just tend to be wide, or they're strangely shaped, which results in a lower length but more total area.
 
 ## Related work
 

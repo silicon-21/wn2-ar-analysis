@@ -3,17 +3,22 @@
 For each event that analysis.py has run, the ARs are detected at every time and
 source (ERA5 and the 1, 3, 5 and 7-day forecasts) with gw2015.detect_hybrid:
 GW2015 on the objects of IVT >= max(85th percentile, 200), keeping only their
-cells with IWV >= 20 mm, with length > 1000 km, length / width > 1 and no
-poleward criterion. Landfall is GW2015's, kept only within the maps' box (25-55N,
-160-105W). The primary AR is, of the ARs with such a landfall, the one with a cell
-nearest 37.5N, 122.5W (the catalogue's point); its landfall and the IVT there are
-compared. Without one, the nearest AR within CONTEXT_DISTANCE is outlined on the
-maps, with no landfall.
+cells with IWV >= 20 mm, with length > 1000 km, length / width > 1, mean IVT
+within 75 deg of the orientation, and no poleward or coherence criterion.
+Landfall uses only the AR's coastal cells within the maps' box (25-55N,
+160-105W): its position is their mean, weighted by onshore IVT, and its strength
+the IVT at the one with most onshore IVT (the peak), which needn't be at the
+position if the AR splits at the coast. The primary AR is, of the ARs with a
+landfall, the one with a cell nearest 37.5N, 122.5W (the catalogue's point);
+its landfall latitude and peak IVT are compared. Without one, the nearest AR
+within CONTEXT_DISTANCE is outlined on the maps, with no landfall.
 
 For an event with max IVT at <max>, saves in the event's folder:
-    ar_<max>_landfall.png       IVT at the landfall and its latitude, by source
+    ar_<max>_landfall.png       landfall latitude and peak onshore IVT, by source
     ar_<max>_landfall.csv       the same as a table, with the primary AR's details
     ar_<max>_landfall_ivt.gif   IVT maps, primary AR outlined, landfall marked
+    ar_<max>_landfall_primary.nc  the primary AR's mask, by source and time, for
+                                matching forecast and ERA5 ARs in the scores
 and, with --detection, to see why objects are or aren't ARs:
     ar_<max>_detection.gif      every object and the criteria it fails, over
                                 the North Pacific
@@ -28,10 +33,12 @@ Usage:
     python landfall.py --sample 10           # 10 random events (fixed seed)
     python landfall.py --events 2023-01-04 2024-02-04     # by start day
     python landfall.py --sample 10 --detection   # also the detection plots
+    python landfall.py --events ... --rescore    # scores from the saved tables
 """
 
 import argparse
 
+from scipy import ndimage
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
@@ -44,9 +51,14 @@ import plot_ivt
 
 REFERENCE_POINT = (37.5, 237.5)  # lat, lon (deg E): the catalogue's point
 # Landfalls count only in this box, the maps' (lat, lat, lon, lon; deg E).
-LANDFALL_BOX = (plot_ivt.LAT_MIN, plot_ivt.LAT_MAX,
-                plot_ivt.LON_MIN % 360, plot_ivt.LON_MAX % 360)
+LANDFALL_BOX = gw2015.HYBRID_LANDFALL_BOX
 CONTEXT_DISTANCE = 1000.0  # km: without a landfall, outline an AR this near.
+# Landfalling primary ARs further apart than this (km, between their nearest
+# cells; 0 if they overlap) are taken to be different ARs: a miss and a false
+# alarm, not a hit. Without saved masks, landfalls more than MATCH_LAT (deg
+# latitude) apart are instead.
+MATCH_DISTANCE = 200.0
+MATCH_LAT = 5.0
 LEADS = (1, 3, 5, 7)
 # Events already examined with gw2015.py, left out of random samples.
 EXAMINED = gw2015.SAMPLE_EVENTS
@@ -62,6 +74,51 @@ def _distance_to_reference(obj, lat, lon):
            + np.cos(lat0) * np.cos(lat1) * np.cos(lon1 - lon0))
     return float(np.degrees(np.arccos(np.clip(cos, -1, 1))).min()
                  * np.pi / 180 * gw2015.EARTH_RADIUS)
+
+
+def _great_circle(lat0, lon0, lat1, lon1):
+    """km between points, in degrees; broadcasts."""
+    lat0, lon0, lat1, lon1 = map(np.radians, (lat0, lon0, lat1, lon1))
+    cos = (np.sin(lat0) * np.sin(lat1)
+           + np.cos(lat0) * np.cos(lat1) * np.cos(lon1 - lon0))
+    return np.arccos(np.clip(cos, -1, 1)) * gw2015.EARTH_RADIUS
+
+
+def object_distance(a, b, lat, lon):
+    """km between the nearest cells of two (lat, lon) masks; 0 if they overlap.
+
+    The nearest cells are always on the boundaries, so only those are compared.
+    """
+    if (a & b).any():
+        return 0.0
+    rows_a, cols_a = np.nonzero(a & ~ndimage.binary_erosion(a))
+    rows_b, cols_b = np.nonzero(b & ~ndimage.binary_erosion(b))
+    return float(_great_circle(lat[rows_a][:, None], lon[cols_a][:, None],
+                               lat[rows_b][None], lon[cols_b][None]).min())
+
+
+def save_primaries(ivt, primaries, path):
+    """Saves the primary AR's mask at every source and time, False without one."""
+    region = gw2015.crop(next(ds for by_time in ivt.values()
+                              for ds in by_time.values() if ds is not None).ivt)
+    masks = {(analysis.source_name(lead), t): (np.zeros(region.shape, bool)
+                                               if obj is None else obj.mask)
+             for lead, by_time in primaries.items() for t, obj in by_time.items()}
+    index = pd.MultiIndex.from_tuples(list(masks), names=["source", "valid_time"])
+    xarray.DataArray(np.stack(list(masks.values())),
+                     coords={"lat": region.lat.values, "lon": region.lon.values},
+                     dims=["entry", "lat", "lon"], name="primary_mask").assign_coords(
+        source=("entry", index.get_level_values(0)),
+        valid_time=("entry", index.get_level_values(1))).to_netcdf(
+        path, encoding={"primary_mask": {"dtype": "u1", "zlib": True}})
+
+
+def load_primaries(path):
+    """{(source, valid_time): mask} and the grid's lat, lon, from save_primaries."""
+    with xarray.open_dataarray(path) as da:
+        masks = {(s, pd.Timestamp(t)): m.astype(bool) for s, t, m in
+                 zip(da.source.values, da.valid_time.values, da.values)}
+        return masks, da.lat.values.astype(float), da.lon.values.astype(float)
 
 
 def _in_box(point):
@@ -91,16 +148,18 @@ def summarise(ivt, objects):
     """One row describing the primary AR at a time and source."""
     obj, distance, landed = primary_ar(objects, ivt)
     row = {"ar": obj is not None, "distance_km": distance,
-           "landfall_lat": np.nan, "landfall_lon": np.nan, "landfall_ivt": np.nan,
+           "landfall_lat": np.nan, "landfall_lon": np.nan, "peak_lat": np.nan,
+           "peak_lon": np.nan, "peak_ivt": np.nan,
            "length_km": np.nan, "ratio": np.nan, "num_ars": sum(o.is_ar
                                                                for o in objects)}
     if obj is None:
         return row, None
     row.update(length_km=obj.length, ratio=obj.length / obj.width)
     if landed:
-        lat, lon = obj.landfall
-        row.update(landfall_lat=lat, landfall_lon=lon - 360,
-                   landfall_ivt=float(ivt.ivt.sel(lat=lat, lon=lon)))
+        peak_lat, peak_lon = obj.landfall_peak
+        row.update(landfall_lat=obj.landfall[0], landfall_lon=obj.landfall[1] - 360,
+                   peak_lat=peak_lat, peak_lon=peak_lon - 360,
+                   peak_ivt=float(ivt.ivt.sel(lat=peak_lat, lon=peak_lon)))
     return row, obj
 
 
@@ -129,11 +188,11 @@ def analyse(event, thresholds, land):
 
 
 def plot_landfall(table, event, out_path):
-    """IVT at the primary AR's landfall and its latitude, by source and time."""
+    """Peak IVT at the primary AR's landfall and its latitude, by source and time."""
     fig, (ax_ivt, ax_lat) = plt.subplots(2, 1, figsize=(9, 8), sharex=True,
                                          layout="constrained")
     times = analysis.event_times(event)
-    for ax, column in ((ax_ivt, "landfall_ivt"), (ax_lat, "landfall_lat")):
+    for ax, column in ((ax_ivt, "peak_ivt"), (ax_lat, "landfall_lat")):
         ax.axvspan(event["Start Date"], event["End Date"], color="#f0efec", zorder=0,
                    label="AR at 37.5\N{DEGREE SIGN}N (CW3E)")
         ax.axvline(event["Max Date"], color="#a3a29d", linewidth=1, linestyle=":",
@@ -151,11 +210,13 @@ def plot_landfall(table, event, out_path):
                     zorder=2 if lead is None else 3, label=name)
         ax.grid(axis="y", color="#e4e3df", linewidth=0.6)
         ax.spines[["top", "right"]].set_visible(False)
-    ax_ivt.set_title("IVT at the primary AR's landfall", loc="left", fontsize=11)
+    ax_ivt.set_title("Landfall strength: IVT at the primary AR's coastal cell of "
+                     "most onshore IVT", loc="left", fontsize=11)
     ax_ivt.set_ylabel("IVT (kg m$^{-1}$ s$^{-1}$)")
     ax_ivt.set_ylim(bottom=0)
-    ax_lat.set_title("Latitude of the primary AR's landfall (blank: no AR, or it "
-                     "doesn't make landfall)", loc="left", fontsize=11)
+    ax_lat.set_title("Landfall latitude: mean of the primary AR's coastal cells, "
+                     "weighted by onshore IVT\n(blank: no AR, or it doesn't make "
+                     "landfall)", loc="left", fontsize=11)
     ax_lat.set_ylabel("Latitude (\N{DEGREE SIGN}N)")
     lats = table["landfall_lat"].dropna()
     ax_lat.set_ylim(min(30, lats.min() - 1) if len(lats) else 30,
@@ -203,8 +264,9 @@ def draw_frames(ivt, table, primaries, event):
                                     f"{row['distance_km']:.0f} km from 37.5N"))
             else:
                 marks.append(((row["landfall_lat"], row["landfall_lon"]),
-                              f"landfall {row['landfall_lat']:.0f}\N{DEGREE SIGN}N, "
-                              f"IVT {row['landfall_ivt']:.0f}"))
+                              f"landfall {row['landfall_lat']:.1f}\N{DEGREE SIGN}N\n"
+                              f"peak IVT {row['peak_ivt']:.0f} at "
+                              f"{row['peak_lat']:.0f}\N{DEGREE SIGN}N"))
         offset = (valid - max_time) // pd.Timedelta(hours=1)
         when = f"{offset:+d}h from event max" if offset else "event max"
         yield plot_ivt.draw_panels(
@@ -212,7 +274,7 @@ def draw_frames(ivt, table, primaries, event):
             f"IVT valid {valid:%Y-%m-%d %H}Z ({when}): ERA5 vs "
             "WeatherNextCyclones_Mini_<2023\nOutline: primary AR (nearest "
             "37.5\N{DEGREE SIGN}N, 122.5\N{DEGREE SIGN}W, with a landfall in "
-            "the box); dot: its landfall",
+            "the box); dot: its landfall (onshore-IVT-weighted)",
             marks=marks, ivt_min=gw2015.FIXED_IVT, outlines=outlines,
             threshold_label=f"{gw2015.FIXED_IVT:g}, the lowest AR detection "
                             "threshold")
@@ -262,12 +324,15 @@ def draw_detection(event, ivt, objects, thresholds, valid):
     key.set_axis_off()
     key.text(0.02, 0.98, gw2015.DETECTION_KEY.replace("\n", " ").replace(
         "the first criterion failed", "every criterion it fails").replace(
+        "landfall (GW2015).", "landfall, the onshore-IVT-weighted mean of the "
+        "AR's coastal cells in the box.  White diamond: peak (most onshore IVT)."
+        ).replace(
         ".  ", ".\n\n") + "\n\nTeal: the objects of IVT above the threshold, "
         "before the IWV threshold.\n\nRejected objects of fewer than "
         f"{gw2015.MIN_CELLS_TO_LABEL} cells aren't drawn.", transform=key.transAxes,
         va="top", ha="left", fontsize=9, wrap=True, color="#2b2a27")
     if arrows is not None:
-        key.quiverkey(arrows, 0.69, 0.16, 500, "500 kg m$^{-1}$ s$^{-1}$",
+        key.quiverkey(arrows, 0.69, 0.13, 500, "500 kg m$^{-1}$ s$^{-1}$",
                       labelpos="E", coordinates="figure",
                       fontproperties={"size": 9})
     if mesh is not None:
@@ -282,7 +347,9 @@ def draw_detection(event, ivt, objects, thresholds, valid):
         f"AR detection, valid {valid:%Y-%m-%d %H}Z ({when}).  IVT \u2265 max(p"
         f"{gw2015.PERCENTILE:g}, {gw2015.FIXED_IVT:g}), IWV \u2265 "
         f"{gw2015.FIXED_IWV:g} mm; length > {gw2015.IWV_LENGTH_MIN:g} km, length / "
-        f"width > {gw2015.HYBRID_RATIO_MIN:g}, no poleward criterion", fontsize=12)
+        f"width > {gw2015.HYBRID_RATIO_MIN:g}, orientation within "
+        f"{gw2015.HYBRID_ORIENTATION_ANGLE:g}\u00b0; no poleward or coherence criterion",
+        fontsize=12)
     return fig
 
 
@@ -300,26 +367,41 @@ def plot_detection(event, ivt, objects, thresholds):
     print(f"Saved {stem}_max.png, {stem}.gif")
 
 
-def score(table):
+def score(table, primaries=None):
     """Scores each forecast's landfalls against ERA5's, by lead.
 
-    hits: times both ERA5 and the forecast have a landfall; misses: ERA5 only;
-    false_alarms: the forecast only. lat_error: mean absolute latitude error over
-    the hits; ivt_error, ivt_bias: mean absolute and signed error of the IVT at
+    hits: times both ERA5 and the forecast have a landfall, of the same AR: their
+    primary ARs within MATCH_DISTANCE of each other, given `primaries` (as
+    load_primaries returns), else landfalls within MATCH_LAT; misses: ERA5's
+    landfall has no such match; false_alarms: the forecast's has none;
+    mismatches: both have one, but of different ARs, counted in misses and
+    false_alarms too. lat_error: mean absolute latitude error over the hits;
+    ivt_error, ivt_bias: mean absolute and signed error of the peak IVT at
     landfall over the hits.
     """
     observed = table.loc["ERA5"]
     scores = {}
     for lead in LEADS:
-        forecast = table.loc[analysis.source_name(lead)]
+        name = analysis.source_name(lead)
+        forecast = table.loc[name]
         obs = observed.reindex(forecast.index)
         has_fc, has_obs = forecast["landfall_lat"].notna(), obs["landfall_lat"].notna()
-        hits = has_fc & has_obs
+        both = has_fc & has_obs
+        if primaries is None:
+            same = (forecast["landfall_lat"] - obs["landfall_lat"]).abs() <= MATCH_LAT
+        else:
+            masks, lat, lon = primaries
+            same = pd.Series({t: both[t] and object_distance(
+                masks[name, t], masks["ERA5", t], lat, lon) <= MATCH_DISTANCE
+                for t in forecast.index})
+        hits = both & same
+        mismatches = both & ~hits
         lat_error = (forecast["landfall_lat"] - obs["landfall_lat"])[hits]
-        ivt_error = (forecast["landfall_ivt"] - obs["landfall_ivt"])[hits]
+        ivt_error = (forecast["peak_ivt"] - obs["peak_ivt"])[hits]
         scores[lead] = {"hits": int(hits.sum()),
-                        "misses": int((has_obs & ~has_fc).sum()),
-                        "false_alarms": int((has_fc & ~has_obs).sum()),
+                        "misses": int((has_obs & ~hits).sum()),
+                        "false_alarms": int((has_fc & ~hits).sum()),
+                        "mismatches": int(mismatches.sum()),
                         "lat_error": lat_error.abs().mean(),
                         "ivt_error": ivt_error.abs().mean(),
                         "ivt_bias": ivt_error.mean(), "times": len(forecast)}
@@ -331,7 +413,8 @@ def summarise_events(scores):
     scores = pd.concat(scores, names=["event"])
     names = scores.index.get_level_values("event")
     by_lead = scores.groupby("lead_days")
-    totals = by_lead[["hits", "misses", "false_alarms", "times"]].sum()
+    totals = by_lead[["hits", "misses", "false_alarms", "mismatches",
+                      "times"]].sum()
     # Errors averaged over all hits, not per event.
     weights = scores["hits"]
     for column in ("lat_error", "ivt_error", "ivt_bias"):
@@ -358,6 +441,9 @@ def main():
                         help="For --sample (default: %(default)s).")
     parser.add_argument("--detection", action="store_true",
                         help="Also plot every object and why it is or isn't an AR.")
+    parser.add_argument("--rescore", action="store_true",
+                        help="Only re-score the events from their saved landfall "
+                             "tables, without detecting or plotting again.")
     args = parser.parse_args()
 
     catalogue = analysis.load_ar_events()
@@ -378,6 +464,19 @@ def main():
             events.append(match.iloc[0])
     print("Events:", ", ".join(analysis.event_dir(e).name for e in events))
 
+    if args.rescore:
+        scores = {}
+        for event in events:
+            folder = analysis.event_dir(event)
+            path = folder / f"ar_{event['Max Date']:%Y%m%dT%H}_landfall.csv"
+            table = pd.read_csv(path, parse_dates=["valid_time"])
+            masks = path.with_name(path.stem + "_primary.nc")
+            scores[folder.name] = score(table.set_index(["source", "valid_time"]),
+                                        load_primaries(masks) if masks.exists()
+                                        else None)
+        summarise_events(scores)
+        return
+
     gw2015.ensure_iwv(events, LEADS)
     thresholds, land = gw2015.load_thresholds(), gw2015.land_mask()
     scores = {}
@@ -385,15 +484,16 @@ def main():
         folder, max_time = analysis.event_dir(event), event["Max Date"]
         print(f"\n=== {folder.name}: max IVT {event['Max IVT']:.0f} at {max_time} ===")
         ivt, table, primaries, objects = analyse(event, thresholds, land)
-        print("Primary AR landfall latitude (IVT there)")
+        print("Primary AR landfall latitude (peak onshore IVT)")
         cells = table.apply(lambda r: "-" if np.isnan(r["landfall_lat"]) else
-                            f"{r['landfall_lat']:.0f} ({r['landfall_ivt']:.0f})",
+                            f"{r['landfall_lat']:.1f} ({r['peak_ivt']:.0f})",
                             axis=1).unstack("source")
         cells.index = cells.index.strftime("%m-%d %HZ")
         print(cells[[analysis.source_name(l) for l in (None, *LEADS)
                      if analysis.source_name(l) in cells]].fillna("").to_string())
         stem = folder / f"ar_{max_time:%Y%m%dT%H}_landfall"
         table.to_csv(f"{stem}.csv")
+        save_primaries(ivt, primaries, f"{stem}_primary.nc")
         plot_landfall(table, event, f"{stem}.png")
         plot_ivt.save_gif(draw_frames(ivt, table, primaries, event),
                           stem.parent / f"{stem.name}_ivt.gif",
@@ -402,7 +502,7 @@ def main():
         print(f"Saved {stem}.csv, {stem}.png, {stem}_ivt.gif")
         if args.detection:
             plot_detection(event, ivt, objects, thresholds)
-        scores[folder.name] = score(table)
+        scores[folder.name] = score(table, load_primaries(f"{stem}_primary.nc"))
     if len(scores) > 1:
         summarise_events(scores)
 
