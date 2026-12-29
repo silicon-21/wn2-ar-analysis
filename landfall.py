@@ -23,8 +23,8 @@ and, with --detection, to see why objects are or aren't ARs:
     ar_<max>_detection.gif      every object and the criteria it fails, over
                                 the North Pacific
     ar_<max>_detection_max.png  the same at the max
-and, over the events, summary/landfall_<first>_to_<last>.csv with the scores by
-lead time.
+and, over the events, summary/landfall_<first>_to_<last>.csv with each event's
+scores by lead time, and .png plotting them.
 
 IWV isn't in analysis.py's cache: the first run reruns the forecasts for it (and
 downloads ERA5's), as `gw2015.py iwv` does.
@@ -408,25 +408,96 @@ def score(table, primaries=None):
     return pd.DataFrame.from_dict(scores, orient="index").rename_axis("lead_days")
 
 
+def total_scores(scores):
+    """Totals of `score` results, concatenated over events, for each lead.
+
+    Counts are summed; hit_rate (hits / ERA5 landfalls) and false_alarm_ratio
+    (false alarms / forecast landfalls) come from the totals, and the errors are
+    averaged over all hits, so every time counts equally, not every event.
+    """
+    by_lead = scores.groupby("lead_days")
+    totals = by_lead[["hits", "misses", "false_alarms", "mismatches",
+                      "times"]].sum()
+    for column in ("lat_error", "ivt_error", "ivt_bias"):
+        totals[column] = ((scores[column] * scores["hits"]).groupby("lead_days").sum()
+                          / totals["hits"])
+    return _add_rates(totals)
+
+
+def _add_rates(scores):
+    return scores.assign(
+        hit_rate=scores["hits"] / (scores["hits"] + scores["misses"]),
+        false_alarm_ratio=scores["false_alarms"] / (scores["hits"]
+                                                    + scores["false_alarms"]))
+
+
+def plot_scores(scores, out_path):
+    """Plots the landfall scores against lead time: each event, and all pooled."""
+    totals = total_scores(scores)
+    scores = _add_rates(scores)
+    num_events = scores.index.get_level_values("event").nunique()
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8.2), layout="constrained")
+    for ax, column, title, ylabel, label_format in (
+            (axes[0, 0], "hit_rate", "Hit rate (higher is better)",
+             "Hits / ERA5 landfalls", "{:.2f}"),
+            (axes[0, 1], "false_alarm_ratio", "False alarm ratio (lower is better)",
+             "False alarms / forecast landfalls", "{:.2f}"),
+            (axes[1, 0], "lat_error", "Landfall latitude error, over hits "
+             "(lower is better)", "Mean absolute error (\N{DEGREE SIGN} latitude)",
+             "{:.1f}"),
+            (axes[1, 1], "ivt_error", "Landfall strength (peak IVT) error, over "
+             "hits (lower is better)", "Mean absolute error (kg m$^{-1}$ s$^{-1}$)",
+             "{:.0f}")):
+        by_event = scores[column].unstack("event")
+        ax.plot(by_event.index, by_event.values, color="#c9c8c2", linewidth=1,
+                marker="o", markersize=3.5, zorder=2,
+                label=["One event"] + [None] * (num_events - 1))
+        ax.plot(totals.index, totals[column], color=analysis.LEAD_STYLES[1][0],
+                linewidth=2.5, marker="o", markersize=8, markeredgecolor="white",
+                markeredgewidth=1.2, zorder=3,
+                label=f"All {num_events} events pooled")
+        for lead, value in totals[column].items():
+            ax.annotate(label_format.format(value), (lead, value), xytext=(0, 9),
+                        textcoords="offset points", ha="center", fontsize=10,
+                        fontweight="bold", color="#2b2a27", zorder=4,
+                        bbox={"facecolor": "white", "edgecolor": "none",
+                              "alpha": 0.8, "pad": 0.8})
+        ax.set_title(title, loc="left", fontsize=11)
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel("Forecast start (days before the event's start)")
+        ax.set_xticks(totals.index)
+        ax.margins(x=0.1)
+        ax.set_ylim(bottom=0)
+        ax.grid(axis="y", color="#e4e3df", linewidth=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    for ax in axes[0]:
+        ax.set_ylim(0, 1.05)
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside lower center",
+               ncols=2, frameon=False)
+    starts = pd.to_datetime(scores.index.get_level_values("event"), format="%Y%m%dT%H")
+    fig.suptitle(f"{num_events} AR events starting {starts.min():%Y-%m-%d} to "
+                 f"{starts.max():%Y-%m-%d}: primary AR landfall, "
+                 "WeatherNextCyclones_Mini_<2023 vs ERA5\nHit: both land, with "
+                 f"their ARs within {MATCH_DISTANCE:.0f} km of each other. Grey "
+                 "gaps: no ERA5 or forecast landfalls, or no hits", fontsize=12)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
 def summarise_events(scores):
     """Prints and saves the scores of several events, {event name: `score`}."""
     scores = pd.concat(scores, names=["event"])
     names = scores.index.get_level_values("event")
-    by_lead = scores.groupby("lead_days")
-    totals = by_lead[["hits", "misses", "false_alarms", "mismatches",
-                      "times"]].sum()
-    # Errors averaged over all hits, not per event.
-    weights = scores["hits"]
-    for column in ("lat_error", "ivt_error", "ivt_bias"):
-        totals[column] = ((scores[column] * weights).groupby("lead_days").sum()
-                          / by_lead["hits"].sum())
     print(f"\n=== Over {names.nunique()} events ===")
-    print(totals.round({"lat_error": 1, "ivt_error": 0, "ivt_bias": 0}).to_string())
+    print(total_scores(scores).round({"lat_error": 1, "ivt_error": 0, "ivt_bias": 0,
+                                      "hit_rate": 2, "false_alarm_ratio": 2})
+          .to_string())
     folder = analysis.model.DATA_DIR / "summary"
     folder.mkdir(exist_ok=True)
-    path = folder / f"landfall_{names.min()}_to_{names.max()}.csv"
-    scores.to_csv(path)
-    print(f"Saved {path}")
+    stem = folder / f"landfall_{names.min()}_to_{names.max()}"
+    scores.to_csv(f"{stem}.csv")
+    plot_scores(scores, f"{stem}.png")
+    print(f"Saved {stem}.csv, {stem}.png")
 
 
 def main():
