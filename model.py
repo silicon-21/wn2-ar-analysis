@@ -10,12 +10,6 @@ Pipeline:
     3. Roll the model out autoregressively in 6h steps.
     4. Report the output variables and pressure levels, and save the forecast
          to ./data for plotting.
-         
-Next steps:
- - Plot IVT using the formula. Need specific_humidity, u_wind, v_wind (For wind vector magnitude)
- - For each AR, check initial conditions 1 / 3 / 5 / 7 days before landfall
- - Extract landfall latitude / peak IVT. Bonus: AR category
- - Compare with archived GFS runs
 
 Usage:
     python model.py                                   # 2024-02-03T00, 24h

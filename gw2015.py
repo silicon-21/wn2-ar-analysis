@@ -1,56 +1,28 @@
-"""AR detection after Guan and Waliser (2015), "GW2015".
+"""AR detection based on Guan and Waliser (2015), "GW2015". More details are
+provided in the README.
 
 Guan, B., and D. E. Waliser (2015), Detection of atmospheric rivers: Evaluation
 and application of an algorithm for global studies, J. Geophys. Res. Atmos.,
-120, 12514-12535, doi:10.1002/2015JD024257. Section numbers below are the paper's.
-
-Steps, for IVT at one time:
-    1. Objects (3.1): contiguous cells with IVT above the threshold, the greater of
-       the 85th percentile for that cell and month and 100 kg m-1 s-1.
-    2. Criteria (3.2, 3.3). An object is discarded if
-       - more than half of its cells have IVT more than 45 deg from its mean IVT;
-       - its mean IVT has no appreciable poleward component (> 50), or it
-         straddles the equator;
-       - its mean IVT is more than 45 deg from its orientation, the mean azimuth
-         of the great-circle arc between the two boundary cells furthest apart (A
-         and B);
-       - it's 2000 km long or less, or its length/width is 2 or less.
-       Axis: at evenly spaced points along arc AB, the cell with the most IVT on
-       the great circle perpendicular to it. Length is summed along the axis,
-       skipping gaps of two or more cells, and width is area / length.
-    3. Landfall (3.4): if the AR overlaps land, and the mean IVT is onshore, the
-       coastal cell with the strongest onshore IVT; not if less than 1000 km of
-       the axis is over the ocean. Islands smaller than a 2.5 x 2.5 deg cell at the
-       equator and enclosed water bodies are ignored.
-
-Where the paper leaves a detail open, the choice made is noted in the code. Also
-given, for comparison: where the axis first crosses the coast.
-
-Differences from the paper: ERA5 on a 1 deg grid and 13 levels (1000-50 hPa)
-instead of ERA-Interim at 1.5 deg on 17 levels (1000-300 hPa); and detection
-over a region (the North Pacific and North America) instead of the globe, so
-objects crossing its edges are cut there.
+120, 12514-12535, doi:10.1002/2015JD024257.
 
 Preprocessing (once): the IVT thresholds, from ERA5 on the model's 1 deg grid.
     python gw2015.py thresholds                   # 1997-2014 as in the paper
     python gw2015.py thresholds --years 1991 2020
 
-ERA5's IVT (its vertical integrals of water vapour flux, conservatively regridded
-to 1 deg like everything else here) is used for the climatology, because
-recomputing our 13-level IVT for decades of ERA5 would take days of downloading.
-It runs a few percent higher than our IVT, so the thresholds are scaled to match,
-by a factor measured at the cached event times where we have both.
+ERA5's IVT (regridded to 1° to match WN2-mini resolution) is used for the 
+climatology. It runs a few percent higher than our IVT, so the thresholds are 
+scaled to match, by a factor measured at the cached event times where we have both.
 
 Sample plots, for events analysis.py has already run (default: a few chosen ones):
     python gw2015.py samples
     python gw2015.py samples --events 2023-01-04 --length-min 1500
     python gw2015.py samples --fixed-threshold 250  # before the thresholds exist
-These save gw2015_<max>.gif (ERA5 and the forecasts over the event) and
-gw2015_<max>_max.png (at the max) in each event's folder, and print the US West
-Coast landfall latitudes next to the old IVT-weighted mean latitude.
+These save gw2015_<max>.gif (ERA5 and the forecasts over the event) and print the 
+US West Coast landfall latitudes next to the old IVT-weighted mean latitude.
 
 IWV next to the detections, to see where IVT comes from moisture or from wind:
     python gw2015.py iwv                          # same options as samples
+
 This saves gw2015_iwv_<max>.gif and gw2015_iwv_<max>_max.png: per source, IVT with
 the detections, IWV, its climatological percentile (once computed, below) and
 IVT / IWV (the moisture-weighted wind). Only forecast IVT
@@ -63,13 +35,9 @@ our IWV like the IVT thresholds), are computed once with
 GW2015 with IWV, climatological vs constant thresholds (needs the IWV
 percentiles):
     python gw2015.py compare                      # --events, --years as samples
-The IVT objects keep only their cells with IWV at or above a threshold, which can
-split them; the criteria then apply to the pieces, with length > 1000 km and
-length / width > 1.5, and landfall doesn't need any of the axis over the ocean.
-Thresholds: IVT as in GW2015 and IWV min(85th percentile, 20 mm) (left column),
-IVT 200 and IWV 20 mm everywhere (middle), or IVT max(85th percentile, 200)
-and IWV 20 mm (right). Saves gw2015_<max>_comparison.gif
-and gw2015_<max>_comparison_max.png and prints the landfall latitudes.
+
+Saves gw2015_<max>_comparison.gif and gw2015_<max>_comparison_max.png and prints 
+the landfall latitudes.
 """
 
 import argparse
@@ -957,7 +925,8 @@ def era5_iwv_path(valid_time, folder):
     return folder / f"iwv_era5_{valid_time:%Y%m%dT%H}.nc"
 
 
-forecast_iwv_path = analysis.forecast_iwv_path
+def forecast_iwv_path(init_time, num_steps, folder):
+    return analysis.forecast_iwv_path(init_time, num_steps, folder)
 
 
 def fetch_era5_iwv(valid_time, levels, folder):
@@ -1413,6 +1382,173 @@ def landfall_table(event, detections):
     table = pd.DataFrame(columns)
     table.index = table.index.strftime("%m-%d %HZ")
     return table
+
+
+# -----------------------------------------------------------------------------
+# The primary AR and its landfall, for analysis.py's object method
+# -----------------------------------------------------------------------------
+
+REFERENCE_POINT = (37.5, 237.5)  # lat, lon (deg E): the catalogue's point
+CONTEXT_DISTANCE = 1000.0  # km: without a landfall, outline an AR this near.
+
+
+def _great_circle(lat0, lon0, lat1, lon1):
+    """km between points, in degrees; broadcasts."""
+    lat0, lon0, lat1, lon1 = map(np.radians, (lat0, lon0, lat1, lon1))
+    cos = (np.sin(lat0) * np.sin(lat1)
+           + np.cos(lat0) * np.cos(lat1) * np.cos(lon1 - lon0))
+    return np.arccos(np.clip(cos, -1, 1)) * EARTH_RADIUS
+
+
+def _distance_to_reference(obj, lat, lon):
+    """km from REFERENCE_POINT to the object's nearest cell."""
+    rows, cols = np.nonzero(obj.mask)
+    return float(_great_circle(*REFERENCE_POINT, lat[rows], lon[cols]).min())
+
+
+def object_distance(a, b, lat, lon):
+    """km between the nearest cells of two (lat, lon) masks; 0 if they overlap.
+
+    The nearest cells are always on the boundaries, so only those are compared.
+    """
+    if (a & b).any():
+        return 0.0
+    rows_a, cols_a = np.nonzero(a & ~ndimage.binary_erosion(a))
+    rows_b, cols_b = np.nonzero(b & ~ndimage.binary_erosion(b))
+    return float(_great_circle(lat[rows_a][:, None], lon[cols_a][:, None],
+                               lat[rows_b][None], lon[cols_b][None]).min())
+
+
+def _in_box(point):
+    lat_min, lat_max, lon_min, lon_max = HYBRID_LANDFALL_BOX
+    return lat_min <= point[0] <= lat_max and lon_min <= point[1] <= lon_max
+
+
+def primary_ar(objects, ivt):
+    """(primary AR, its distance in km, whether its landfall counts).
+
+    The AR nearest REFERENCE_POINT with a landfall in HYBRID_LANDFALL_BOX; else the
+    nearest AR within CONTEXT_DISTANCE; else (None, nan, False).
+    """
+    region = crop(ivt)
+    lat, lon = region.lat.values.astype(float), region.lon.values.astype(float)
+    ars = sorted((_distance_to_reference(o, lat, lon), i)
+                 for i, o in enumerate(objects) if o.is_ar)
+    for distance, i in ars:
+        if objects[i].landfall is not None and _in_box(objects[i].landfall):
+            return objects[i], distance, True
+    if ars and ars[0][0] <= CONTEXT_DISTANCE:
+        return objects[ars[0][1]], ars[0][0], False
+    return None, np.nan, False
+
+
+def primary_summary(ivt, objects):
+    """One row describing the primary AR at a time and source."""
+    obj, distance, landed = primary_ar(objects, ivt)
+    row = {"ar": obj is not None, "distance_km": distance,
+           "landfall_lat": np.nan, "landfall_lon": np.nan, "peak_lat": np.nan,
+           "peak_lon": np.nan, "peak_ivt": np.nan,
+           "length_km": np.nan, "ratio": np.nan, "num_ars": sum(o.is_ar for o in objects)}
+
+    if obj is None:
+        return row, None
+    row.update(length_km=obj.length, ratio=obj.length / obj.width)
+    if landed:
+        peak_lat, peak_lon = obj.landfall_peak
+        row.update(landfall_lat=obj.landfall[0], landfall_lon=obj.landfall[1] - 360,
+                   peak_lat=peak_lat, peak_lon=peak_lon - 360,
+                   peak_ivt=float(ivt.ivt.sel(lat=peak_lat, lon=peak_lon)))
+    return row, obj
+
+
+def draw_detection(event, ivt, objects, thresholds, valid):
+    """One figure, a map per source, of the detection at `valid`.
+
+    IVT shaded from the lowest detection threshold, with arrows; the objects of
+    IVT above the threshold (before the IWV threshold) outlined in teal; then the
+    objects after it: ARs with their axis and landfall, rejected objects with
+    every criterion they fail.
+    """
+    import cartopy.crs as ccrs
+    import matplotlib.pyplot as plt
+
+    data = ccrs.PlateCarree()
+    fig, axes = plt.subplots(2, 3, figsize=(17.4, 8.4), layout="constrained",
+                             subplot_kw={"projection": ccrs.PlateCarree(
+                                 central_longitude=180)})
+    ivt_threshold = variant_thresholds("hybrid", thresholds, None,
+                                              valid.month)[0]
+    mesh = arrows = None
+    for ax, lead in zip(axes.flat, ivt):
+        title = (f"ERA5 (observed)\nvalid {valid:%Y-%m-%d %H}Z" if lead is None
+                 else analysis.forecast_title(event, lead, valid))
+        _map_axes(ax, title)
+        ds = ivt[lead][valid]
+        if ds is None:
+            continue
+        region = crop(ds)
+        lat, lon = region.lat.values, region.lon.values
+        mesh = _ivt_mesh(ax, region, ivt_min=FIXED_IVT)
+        arrows = _ivt_arrows(ax, region)
+        above = region.ivt.values >= crop(ivt_threshold).values
+        labels, count = ndimage.label(above, structure=np.ones((3, 3)))
+        sizes = ndimage.sum(above, labels, range(1, count + 1))
+        big = np.isin(labels, 1 + np.flatnonzero(
+            sizes >= MIN_CELLS_TO_LABEL))
+        if big.any():
+            ax.contour(lon, lat, big.astype(float), levels=[0.5],
+                       colors=IVT_OBJECT_COLOR, linewidths=1.3,
+                       transform=data, zorder=3)
+        lines = _draw_objects(ax, objects[lead][valid], lat, lon,
+                                     all_failures=True)
+        _corner_text(ax, lines or ["no AR detected"])
+    key = axes.flat[-1]
+    key.set_axis_off()
+    key.text(0.02, 0.98, DETECTION_KEY.replace("\n", " ").replace(
+        "the first criterion failed", "every criterion it fails").replace(
+        "landfall (GW2015).", "landfall, the onshore-IVT-weighted mean of the "
+        "AR's coastal cells in the box.  White diamond: peak (most onshore IVT)."
+        ).replace(
+        ".  ", ".\n\n") + "\n\nTeal: the objects of IVT above the threshold, "
+        "before the IWV threshold.\n\nRejected objects of fewer than "
+        f"{MIN_CELLS_TO_LABEL} cells aren't drawn.", transform=key.transAxes,
+        va="top", ha="left", fontsize=9, wrap=True, color="#2b2a27")
+    if arrows is not None:
+        key.quiverkey(arrows, 0.69, 0.13, 500, "500 kg m$^{-1}$ s$^{-1}$",
+                      labelpos="E", coordinates="figure",
+                      fontproperties={"size": 9})
+    if mesh is not None:
+        cbar = fig.colorbar(mesh, ax=axes, orientation="horizontal", extend="max",
+                            shrink=0.5, aspect=40, pad=0.015)
+        cbar.set_label("IVT (kg m$^{-1}$ s$^{-1}$), unshaded below "
+                       f"{FIXED_IVT:g}; arrows everywhere", fontsize=9)
+        cbar.ax.tick_params(labelsize=8)
+    offset = (valid - event["Max Date"]) // pd.Timedelta(hours=1)
+    when = f"{offset:+d}h from event max" if offset else "event max"
+    fig.suptitle(
+        f"AR detection, valid {valid:%Y-%m-%d %H}Z ({when}).  IVT \u2265 max(p"
+        f"{PERCENTILE:g}, {FIXED_IVT:g}), IWV \u2265 "
+        f"{FIXED_IWV:g} mm; length > {IWV_LENGTH_MIN:g} km, length / "
+        f"width > {HYBRID_RATIO_MIN:g}, orientation within "
+        f"{HYBRID_ORIENTATION_ANGLE:g}\u00b0; no poleward or coherence criterion",
+        fontsize=12)
+    return fig
+
+
+def plot_detection(event, ivt, objects, thresholds):
+    """GIF of `draw_detection` over the event, and PNG at the max."""
+    import matplotlib.pyplot as plt
+
+    stem = analysis.event_dir(event) / f"ar_{event['Max Date']:%Y%m%dT%H}_detection"
+    fig = draw_detection(event, ivt, objects, thresholds, event["Max Date"])
+    fig.savefig(f"{stem}_max.png", dpi=110)
+    plt.close(fig)
+    plot_ivt.save_gif(
+        (draw_detection(event, ivt, objects, thresholds, t) for t in ivt[None]),
+        stem.parent / f"{stem.name}.gif", seconds_per_frame=2.0, dpi=85,
+        reserved_colors=(plot_ivt.LOW_IVT_COLOR, AXIS_COLOR, "#1a1a19",
+                         "#7d7c77", "#5f5e5a", IVT_OBJECT_COLOR))
+    print(f"Saved {stem}_max.png, {stem}.gif")
 
 
 def main():
