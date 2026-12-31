@@ -16,15 +16,19 @@ Overall, this object-based method provides some significant advantages over our 
  - We're no longer averaging over only US West Coast cells, so this same method could in theory be used to analyze landfalls elsewhere in the globe.
  - If there are multiple AR objects on the West Coast, or if there's a larger area of high IVT (e.g. the IVT "spiral" around a strong low pressure system), we can isolate the object we care about
 
-Next steps:
- - Measure AR size in addition to other metrics (location, strength) because size matters
- - Add some more "padding" to the forecast and try to adjust the scores for timing error
- - More analysis on whether error changes based on latitude
- - See if we can run an ensemble (probably need GPU for this)
- - Add a physics check (try 850mb winds vs heights)
- - Try and fine tune the model to be better (although it already seems pretty good)
+## Overall Results
+ - Latitude / IVT error and miss percentages generally increase with greater lead times (as you would expect). We'd need to do a similar experiment for physics-based forecasts, but it seems to be about the same as what you'd normally expect (66km one day out, 374km a week out)
+ - Errors are somewhat less for the coast IVT-weighted method, likely since it's artificially clamped to strictly the US West Coast. The 7-day forecast will sometimes send very strong ARs into British Columbia that wouldn't get fully counted here
 
-### Full AR detection algorithm
+![Scores from object detection method](data/summary/landfall_20230104T10_to_20251231T14.png)
+![Scores from coast IVT-weighted method](data/summary/ar_20230104T10_to_20251231T14.png)
+
+ - Short-term forecasts also seem to have a "wet bias" (especially in the 1 to 3 day range); IVT values are on average forecast too high (statistically significant)
+ - Seven-day latitude forecasts are also on average too far north, but this isn't statistically significant. The event list also includes years like 2023 and 2024, which were much wetter in California (so forecasts might have had a tendency to trend further south)
+
+![Biases for object detection method](data/summary/landfall_20230104T10_to_20251231T14_bias.png)
+
+## Full AR detection algorithm
 Based on GW2015, but overall more lenient and geared towards detecting West Coast moisture plumes
  1. Start by detecting regions of high IVT; use a maximum of 200 IVT and 85th percentile (as in the paper)
  2. To "clean up" the objects, only select the grid cells with at least 20mm IWV or 85th percentile IWV (whichever is greater). This helps get rid of things like spirals of IVT around the core of low pressure systems, which are drier and windier, and trims objects down to their moist core. This does get rid of grid cells in more inland areas (e.g. the Great Basin), but this is fine since we're only looking at coastal landfalls.
@@ -33,6 +37,14 @@ Based on GW2015, but overall more lenient and geared towards detecting West Coas
     - Sometimes ARs hitting the West Coast tend to be very zonally oriented (see 10-26-2025 as an example). These would fail the poleward requirement despite having other characteristics of an AR (it just wouldn't be a typical "Pineapple Express" with a subtropical moisture tap)
     - For strangely shaped ARs (like the southeasterly oriented object on 12-23-2025), the flow can sometimes vary by quite a bit from the calculated orientation. Overall, there just aren't that many non-AR high-IVT objects impacting the West Coast that make a strict 45° limit necessary
  4. The axis and AR length are calculated the same as in GW2015. The length limit is relaxed to 1000km to help detect smaller systems along the West Coast. The minimum required length / width ratio is also relaxed to 1. Sometimes ARs just tend to be wide, or they're strangely shaped, which results in a lower length but more total area.
+
+ ## Next Steps
+ - Measure AR size in addition to other metrics (location, strength) because size matters
+ - Add some more "padding" to the forecast and try to adjust the scores for timing error
+ - More analysis on whether error changes based on latitude
+ - See if we can run an ensemble (probably need GPU for this)
+ - Add a physics check (try 850mb winds vs heights)
+ - Try and fine tune the model to be better (although it already seems pretty good)
 
 ## Related work
 

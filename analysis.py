@@ -29,6 +29,8 @@ Each event has its own folder, ./data/<start>/, named after the event's start
         ar_<max>_landfall.png           time series of its latitude and peak IVT
         ar_<max>_landfall_ivt.gif       IVT maps, primary AR outlined, landfall marked
         ar_<max>_landfall_primary.nc    the primary AR's mask, to match ARs in scoring
+        ar_<max>_landfall_bias.png      each forecast's latitude and peak IVT bias
+                                        at its hits, against time
         with --detection, every object and the criteria it fails:
         ar_<max>_detection.gif, ar_<max>_detection_max.png (at the max)
     coast:
@@ -38,7 +40,8 @@ Each event has its own folder, ./data/<start>/, named after the event's start
 
 With several events, their scores are also summarized by lead time, for the events
 that start from <first> to <last>, in summary/landfall_<first>_to_<last>.csv and
-.png (objects) or summary/ar_<first>_to_<last>.csv and .png (coast)
+.png (objects) or summary/ar_<first>_to_<last>.csv and .png (coast); for objects,
+also summary/landfall_<first>_to_<last>_bias.png (latitude and peak IVT bias).
 
 The data behind each event is cached in its folder too, so re-running only redoes
 what's missing (and only loads the model if a forecast is):
@@ -399,14 +402,15 @@ def plot_event_series(table, event, panels, suptitle, out_path):
         ax.set_title(title, loc="left", fontsize=11)
         ax.set_ylabel(ylabel)
         ax.set_ylim(*limits)
+        if limits[0] is not None and limits[0] < 0:
+            ax.axhline(0, color="#7d7c77", linewidth=1, zorder=1)
         ax.grid(axis="y", color="#e4e3df", linewidth=0.6)
         ax.spines[["top", "right"]].set_visible(False)
     axes[-1].set_xticks(times)
     axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%b %d\n%HZ"))
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center",
                ncols=3, frameon=False)
-    fig.suptitle(f"AR event of {event['Max Date']:%Y-%m-%d}: {suptitle}ERA5 vs "
-                 f"{MODEL_NAME}", fontsize=12)
+    fig.suptitle(f"AR event of {event['Max Date']:%Y-%m-%d}: {suptitle}", fontsize=12)
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
 
@@ -447,11 +451,40 @@ def draw_event_frames(ivt, table, event, mark, outlines=None, note="",
             **map_options)
 
 
-def plot_scores(scores, overall, panels, overall_label, note, out_path):
+def _symmetric_limits(values, margin=1.1):
+    """(-m, m) covering the finite values, for a signed quantity."""
+    values = np.asarray(values, float)
+    extent = np.nanmax(np.abs(values)) if np.isfinite(values).any() else 1.0
+    return -margin * extent, margin * extent
+
+
+def event_bootstrap(scores, column, weight="hits", samples=20000, seed=0):
+    """95% interval of the `weight`-weighted mean of `column` over events, by
+    lead, resampling whole events: times within an event aren't independent.
+
+    Returns a DataFrame indexed by lead_days with columns low, high.
+    """
+    rng = np.random.default_rng(seed)
+    intervals = {}
+    for lead, group in scores.groupby("lead_days"):
+        group = group[group[column].notna() & (group[weight] > 0)]
+        sums = (group[column] * group[weight]).values
+        weights = group[weight].values
+        picks = rng.integers(0, len(group), (samples, len(group)))
+        means = sums[picks].sum(axis=1) / weights[picks].sum(axis=1)
+        intervals[lead] = np.percentile(means, [2.5, 97.5])
+    return pd.DataFrame.from_dict(intervals, orient="index", columns=["low", "high"]
+                                  ).rename_axis("lead_days")
+
+
+def plot_scores(scores, overall, panels, overall_label, note, out_path,
+                intervals=False):
     """Plots scores against lead time: each event's, and over all of them.
 
     `scores` is indexed by (event, lead_days), `overall` by lead_days; `panels`
-    lists (column, title, ylabel, label format, top of the y-axis or None).
+    lists (column, title, ylabel, label format, top of the y-axis or None, or
+    "signed" for an axis symmetric about a zero line). With `intervals`, the
+    overall line gets a shaded `event_bootstrap` 95% interval.
     """
     num_events = scores.index.get_level_values("event").nunique()
     ncols = 3 if len(panels) == 3 else 2
@@ -468,6 +501,11 @@ def plot_scores(scores, overall, panels, overall_label, note, out_path):
                 linewidth=2.5, marker="o", markersize=8, markeredgecolor="white",
                 markeredgewidth=1.2, zorder=3,
                 label=overall_label.format(num_events=num_events))
+        if intervals:
+            band = event_bootstrap(scores, column)
+            ax.fill_between(band.index, band["low"], band["high"],
+                            color=LEAD_STYLES[1][0], alpha=0.3, linewidth=0,
+                            zorder=2.5, label="95% interval, resampling events")
         for lead, value in overall[column].items():
             ax.annotate(label_format.format(value), (lead, value), xytext=(0, 9),
                         textcoords="offset points", ha="center", fontsize=10,
@@ -479,11 +517,16 @@ def plot_scores(scores, overall, panels, overall_label, note, out_path):
         ax.set_xlabel("Forecast start (days before the event's start)")
         ax.set_xticks(overall.index)
         ax.margins(x=0.1)
-        ax.set_ylim(0, top)
+        if top == "signed":
+            ax.set_ylim(*_symmetric_limits(by_event.values))
+            ax.axhline(0, color="#7d7c77", linewidth=1, zorder=1)
+        else:
+            ax.set_ylim(0, top)
         ax.grid(axis="y", color="#e4e3df", linewidth=0.6)
         ax.spines[["top", "right"]].set_visible(False)
-    fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="outside lower center",
-               ncols=2, frameon=False)
+    handles = axes.flat[0].get_legend_handles_labels()
+    fig.legend(*handles, loc="outside lower center", ncols=len(handles[0]),
+               frameon=False)
     starts = pd.to_datetime(scores.index.get_level_values("event"), format="%Y%m%dT%H")
     fig.suptitle(f"{num_events} AR events starting {starts.min():%Y-%m-%d} to "
                  f"{starts.max():%Y-%m-%d}: {MODEL_NAME} vs ERA5{note}", fontsize=12)
@@ -558,7 +601,7 @@ class CoastMethod:
     name = "coast"
     summary_prefix = "ar"
     needs_iwv = False
-    series_title = ""
+    series_title = f"ERA5 vs {MODEL_NAME}"
     overall_label = "Average of {num_events} events"
     summary_note = ""
     score_panels = (
@@ -668,6 +711,11 @@ class CoastMethod:
         averages = by_lead[["overlap", "lat_error", "ivt_error", "ivt_bias"]].mean()
         return averages.join(by_lead[["missed", "times"]].sum().astype(int))
 
+    bias_panels = None
+
+    def plot_bias(self, table, extra, event, paths):
+        pass
+
     def plot_detection(self, event, ivt, extra):
         raise ValueError("The coast method has no detection to plot.")
 
@@ -708,7 +756,7 @@ class ObjectsMethod:
     name = "objects"
     summary_prefix = "landfall"
     needs_iwv = True
-    series_title = "primary AR landfall, "
+    series_title = f"primary AR landfall, ERA5 vs {MODEL_NAME}"
     overall_label = "All {num_events} events pooled"
     summary_note = ("\nHit: both land, with their ARs within "
                     f"{MATCH_DISTANCE:.0f} km of each other. Grey gaps: no ERA5 "
@@ -722,8 +770,14 @@ class ObjectsMethod:
          "Mean absolute error (\N{DEGREE SIGN} latitude)", "{:.1f}", None),
         ("ivt_error", "Landfall strength (peak IVT) error, over hits (lower is "
          "better)", "Mean absolute error (kg m$^{-1}$ s$^{-1}$)", "{:.0f}", None))
-    rounding = {"lat_error": 1, "ivt_error": 0, "ivt_bias": 0, "hit_rate": 2,
-                "false_alarm_ratio": 2}
+    rounding = {"lat_error": 1, "lat_bias": 1, "ivt_error": 0, "ivt_bias": 0,
+                "ivt_bias_pct": 1, "hit_rate": 2, "false_alarm_ratio": 2}
+    bias_panels = (
+        ("lat_bias", "Landfall latitude bias, over hits (+: forecast too far "
+         "north)", "Mean forecast \u2212 ERA5 (\N{DEGREE SIGN} latitude)", "{:+.1f}",
+         "signed"),
+        ("ivt_bias_pct", "Landfall strength (peak IVT) bias, over hits",
+         "Mean forecast \u2212 ERA5 (% of ERA5)", "{:+.0f}%", "signed"))
     frame_note = ("\nOutline: primary AR (nearest 37.5\N{DEGREE SIGN}N, "
                   "122.5\N{DEGREE SIGN}W); dot: its onshore-IVT-weighted landfall")
     gif_colors = (plot_ivt.LOW_IVT_COLOR, plot_ivt.OUTLINE_COLOR)
@@ -738,7 +792,7 @@ class ObjectsMethod:
         stem = f"ar_{event['Max Date']:%Y%m%dT%H}_landfall"
         return {key: event_dir(event) / f"{stem}{suffix}" for key, suffix in (
             ("csv", ".csv"), ("series", ".png"), ("gif", "_ivt.gif"),
-            ("primary", "_primary.nc"))}
+            ("primary", "_primary.nc"), ("bias", "_bias.png"))}
 
     def evaluate(self, event, ivt):
         """Detects the ARs at every source and time.
@@ -819,41 +873,77 @@ class ObjectsMethod:
                                                      dims=("lat", "lon"))
                 for (source, t), mask in extra["masks"].items()}
 
+    def matches(self, table, extra, lead):
+        """(forecast, ERA5 at its times, hits) for a lead: tables of the forecast's
+        and ERA5's rows, and where both have a landfall, of the same AR (their
+        primary ARs within MATCH_DISTANCE of each other)."""
+        masks, lat, lon = extra["masks"], extra["lat"], extra["lon"]
+        name = source_name(lead)
+        forecast = table.loc[name]
+        obs = table.loc["ERA5"].reindex(forecast.index)
+        both = forecast["landfall_lat"].notna() & obs["landfall_lat"].notna()
+        hits = pd.Series({t: both[t] and gw2015.object_distance(
+            masks[name, t], masks["ERA5", t], lat, lon) <= MATCH_DISTANCE
+            for t in forecast.index}, dtype=bool)
+        return forecast, obs, hits
+
+    @staticmethod
+    def _biases(forecast, obs):
+        """Signed landfall latitude error (deg) and peak IVT error (% of ERA5's)."""
+        return pd.DataFrame({
+            "lat_bias": forecast["landfall_lat"] - obs["landfall_lat"],
+            "ivt_bias_pct": 100 * (forecast["peak_ivt"] - obs["peak_ivt"])
+                            / obs["peak_ivt"]})
+
     def score(self, table, extra):
         """Scores each forecast's landfalls against ERA5's, by lead.
 
-        hits: times both ERA5 and the forecast have a landfall, of the same AR:
-        their primary ARs within MATCH_DISTANCE of each other; misses: ERA5's
-        landfall has no such match; false_alarms: the forecast's has none;
-        mismatches: both have one, but of different ARs, counted in misses and
-        false_alarms too. lat_error: mean absolute latitude error over the hits;
-        ivt_error, ivt_bias: mean absolute and signed error of the peak IVT at
-        landfall over the hits.
+        hits: times both ERA5 and the forecast have a landfall, of the same AR
+        (`matches`); misses: ERA5's landfall has no such match; false_alarms: the
+        forecast's has none; mismatches: both have one, but of different ARs,
+        counted in misses and false_alarms too. Over the hits: lat_error, lat_bias:
+        mean absolute and signed latitude error (+: forecast too far north);
+        ivt_error, ivt_bias: mean absolute and signed error of the peak IVT;
+        ivt_bias_pct: mean signed error of the peak IVT as a percentage of
+        ERA5's.
         """
-        masks, lat, lon = extra["masks"], extra["lat"], extra["lon"]
-        observed = table.loc["ERA5"]
         scores = {}
         for lead in _leads_in(table):
-            name = source_name(lead)
-            forecast = table.loc[name]
-            obs = observed.reindex(forecast.index)
+            forecast, obs, hits = self.matches(table, extra, lead)
             has_fc = forecast["landfall_lat"].notna()
             has_obs = obs["landfall_lat"].notna()
-            both = has_fc & has_obs
-            hits = pd.Series({t: both[t] and gw2015.object_distance(
-                masks[name, t], masks["ERA5", t], lat, lon) <= MATCH_DISTANCE
-                for t in forecast.index}, dtype=bool)
             lat_error = (forecast["landfall_lat"] - obs["landfall_lat"])[hits]
             ivt_error = (forecast["peak_ivt"] - obs["peak_ivt"])[hits]
+            biases = self._biases(forecast, obs)[hits]
             scores[lead] = {"hits": int(hits.sum()),
                             "misses": int((has_obs & ~hits).sum()),
                             "false_alarms": int((has_fc & ~hits).sum()),
-                            "mismatches": int((both & ~hits).sum()),
+                            "mismatches": int((has_fc & has_obs & ~hits).sum()),
                             "lat_error": lat_error.abs().mean(),
+                            "lat_bias": biases["lat_bias"].mean(),
                             "ivt_error": ivt_error.abs().mean(),
-                            "ivt_bias": ivt_error.mean(), "times": len(forecast)}
+                            "ivt_bias": ivt_error.mean(),
+                            "ivt_bias_pct": biases["ivt_bias_pct"].mean(),
+                            "times": len(forecast)}
         return _add_rates(pd.DataFrame.from_dict(scores, orient="index")
                           .rename_axis("lead_days"))
+
+    def plot_bias(self, table, extra, event, paths):
+        """Time series of each forecast's biases at its hits."""
+        biases = {}
+        for lead in _leads_in(table):
+            forecast, obs, hits = self.matches(table, extra, lead)
+            biases[source_name(lead)] = self._biases(forecast, obs).where(hits)
+        biases = pd.concat(biases, names=["source"])
+        plot_event_series(biases, event, (
+            ("lat_bias", "Landfall latitude bias: forecast − ERA5 (+: forecast "
+             "too far north)", "Latitude error (\N{DEGREE SIGN})",
+             _symmetric_limits(biases["lat_bias"])),
+            ("ivt_bias_pct", "Landfall strength bias: forecast − ERA5 peak IVT, "
+             "as a percentage of ERA5's", "IVT error (% of ERA5)",
+             _symmetric_limits(biases["ivt_bias_pct"]))),
+            f"{MODEL_NAME} bias vs ERA5 at hits\n(the forecast's primary AR "
+            "lands, and is ERA5's; blank: no hit)", paths["bias"])
 
     def overall(self, scores):
         """Totals of `score` results over events, for each lead.
@@ -865,7 +955,8 @@ class ObjectsMethod:
         by_lead = scores.groupby("lead_days")
         totals = by_lead[["hits", "misses", "false_alarms", "mismatches",
                           "times"]].sum()
-        for column in ("lat_error", "ivt_error", "ivt_bias"):
+        for column in ("lat_error", "lat_bias", "ivt_error", "ivt_bias",
+                       "ivt_bias_pct"):
             totals[column] = ((scores[column] * scores["hits"]).groupby("lead_days")
                               .sum() / totals["hits"])
         return _add_rates(totals)
@@ -905,6 +996,7 @@ def evaluate_event(method, event, leads, detection=False):
                                         method.outlines(extra), method.frame_note,
                                         **method.map_options),
                       paths["gif"], reserved_colors=method.gif_colors)
+    method.plot_bias(table, extra, event, paths)
     print()
     for path in paths.values():
         print(f"Saved {path}")
@@ -927,6 +1019,13 @@ def summarise_events(method, scores):
     plot_scores(scores, overall, method.score_panels, method.overall_label,
                 method.summary_note, f"{stem}.png")
     print(f"\nSaved {stem}.csv\nSaved {stem}.png")
+    if method.bias_panels:
+        plot_scores(scores, overall, method.bias_panels, method.overall_label,
+                    method.summary_note + ".\nShaded: 95% interval of the pooled "
+                    "bias, resampling whole events (times within one aren't "
+                    "independent)", f"{stem}_bias.png",
+                    intervals=True)
+        print(f"Saved {stem}_bias.png")
 
 
 def select_events(parser, args):
@@ -983,8 +1082,9 @@ def main():
                         help="Objects method: also plot every object and why it is "
                              "or isn't an AR.")
     parser.add_argument("--rescore", action="store_true",
-                        help="Only re-score the events from their saved tables, "
-                             "without running, detecting or plotting again.")
+                        help="Only re-score the events from their saved tables "
+                             "and redraw the plots of the scores, without running, "
+                             "detecting or drawing the maps again.")
     args = parser.parse_args()
     if args.until and not args.since:
         parser.error("--until needs --since.")
@@ -998,8 +1098,12 @@ def main():
 
     t0 = time.time()
     if args.rescore:
-        scores = {event_dir(event).name: method.score(*method.load(method.paths(event)))
-                  for event in events}
+        scores = {}
+        for event in events:
+            paths = method.paths(event)
+            table, extra = method.load(paths)
+            method.plot_bias(table, extra, event, paths)
+            scores[event_dir(event).name] = method.score(table, extra)
         summarise_events(method, scores)
         return
 
